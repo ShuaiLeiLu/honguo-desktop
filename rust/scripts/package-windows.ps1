@@ -6,8 +6,12 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $RustDir = Join-Path $Root "rust"
 if (-not $Version) {
-  $pkg = Get-Content (Join-Path $Root "package.json") -Raw | ConvertFrom-Json
-  $Version = ($pkg.version -replace '\.0$','')
+  $cargoText = Get-Content (Join-Path $RustDir "Cargo.toml") -Raw
+  if ($cargoText -match '(?m)^\s*version\s*=\s*"([^"]+)"') {
+    $Version = ($Matches[1] -replace '\.0$','')
+  } else {
+    $Version = "10.1"
+  }
 }
 $Binary = if ($env:HG_BINARY) { $env:HG_BINARY } else { Join-Path $RustDir "target\release\hg-gui.exe" }
 if (-not (Test-Path $Binary)) { throw "Rust GUI binary missing: $Binary" }

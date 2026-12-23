@@ -113,8 +113,9 @@ jobs:
           python3 - <<'PY'
           import base64, datetime, hashlib, json, pathlib, re
 
-          pkg = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))
-          version = pkg["version"]
+          cargo_text = pathlib.Path("rust/Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'^\s*version\s*=\s*"([^"]+)"', cargo_text, re.M)
+          version = m.group(1) if m else "10.1.0"
           pub = re.sub(r"\.0$", "", version)
           stage = pathlib.Path("macos-stage")
           files = []
