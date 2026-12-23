@@ -738,12 +738,12 @@ mod win32 {
         fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
         fn PeekMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
         fn PostThreadMessageW(thread_id: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
-        fn GetCurrentThreadId() -> u32;
         fn PostQuitMessage(exit_code: i32);
     }
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetCurrentThreadId() -> u32;
         fn GetLastError() -> u32;
     }
 

@@ -36,12 +36,12 @@ pub struct RendererSecurity {
 fn normalize_file_path(path: std::path::PathBuf) -> std::path::PathBuf {
     #[cfg(windows)]
     {
-        let text = path.to_string_lossy().to_string();
+        let mut text = path.to_string_lossy().to_string();
         let bytes = text.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_lowercase() && bytes[1] == b':' {
-            let mut updated = text;
-            updated.replace_range(0..1, &(bytes[0] as char).to_ascii_uppercase().to_string());
-            return std::path::PathBuf::from(updated);
+            let upper = (bytes[0] as char).to_ascii_uppercase().to_string();
+            text.replace_range(0..1, &upper);
+            return std::path::PathBuf::from(text);
         }
     }
     path
