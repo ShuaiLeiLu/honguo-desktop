@@ -7,11 +7,33 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
+
+#[cfg(unix)]
+fn write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let written = file.seek_write(buf, offset)?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            ));
+        }
+        buf = &buf[written..];
+        offset += written as u64;
+    }
+    Ok(())
+}
 
 pub const DEFAULT_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 pub const DEFAULT_MIN_PARALLEL_BYTES: usize = 3 * 1024 * 1024;
@@ -508,7 +530,7 @@ where
     }
     if total_bytes < options.min_parallel_bytes || options.concurrency <= 1 {
         let file = create_output(tmp_path)?;
-        file.write_at(&first_buf, 0)
+        write_all_at(&file, &first_buf, 0)
             .map_err(|e| DownloadError::new("FS_ERROR", &e.to_string()))?;
         let rest_start = first_buf.len();
         let rest_len = total_bytes - rest_start;
@@ -526,7 +548,7 @@ where
                 rest_res.data.len()
             )));
         }
-        file.write_at(&rest_res.data, rest_start as u64)
+        write_all_at(&file, &rest_res.data, rest_start as u64)
             .map_err(|e| DownloadError::new("FS_ERROR", &e.to_string()))?;
         picker.note_rate(
             &probe_url,
@@ -549,7 +571,7 @@ where
         offset += options.chunk_size;
     }
     let file = Arc::new(create_output(tmp_path)?);
-    file.write_at(&first_buf, 0)
+    write_all_at(&file, &first_buf, 0)
         .map_err(|e| DownloadError::new("FS_ERROR", &e.to_string()))?;
     let next_job = AtomicUsize::new(0);
     let first_error: Mutex<Option<DownloadError>> = Mutex::new(None);
@@ -616,8 +638,7 @@ where
                                 res.data.len()
                             )));
                         }
-                        file_ref
-                            .write_at(&res.data, start as u64)
+                        write_all_at(&file_ref, &res.data, start as u64)
                             .map_err(|e| DownloadError::new("FS_ERROR", &e.to_string()))?;
                         picker_ref.note_rate(
                             &value_field_string(&chosen, "url"),
