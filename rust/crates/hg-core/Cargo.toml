@@ -1,0 +1,22 @@
+[package]
+name = "hg-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+url.workspace = true
+regex.workspace = true
+rand.workspace = true
+base64.workspace = true
+percent-encoding.workspace = true
+ed25519-dalek.workspace = true
+chrono.workspace = true
+unicode-normalization.workspace = true
+rusqlite.workspace = true
+aes.workspace = true
+libc.workspace = true

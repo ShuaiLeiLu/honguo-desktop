@@ -109,3 +109,5 @@ backups/
 
 /.superpowers/
 
+build/
+rust/target/

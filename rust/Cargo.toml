@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hg-core",
+    "crates/hg-sources",
+    "crates/hg-media",
+    "crates/hg-download",
+    "crates/hg-account",
+    "crates/hg-desktop",
+    "crates/hg-net",
+    "crates/hg-server",
+    "crates/hg-gui",
+    "crates/hg-bench",
+]
+
+[workspace.package]
+version = "10.1.0"
+edition = "2021"
+license = "GPL-3.0"
+repository = "https://github.com/ShuaiLeiLu/honguo-desktop"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+sha2 = "0.10"
+url = "2"
+regex = "1"
+rand = "0.8"
+base64 = "0.22"
+percent-encoding = "2"
+ed25519-dalek = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+unicode-normalization = "0.1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+md5 = "0.7"
+aes = "0.8"
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json", "stream", "socks", "gzip", "brotli", "deflate", "cookies", "multipart"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"

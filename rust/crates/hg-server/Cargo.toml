@@ -1,0 +1,21 @@
+[package]
+name = "hg-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hg-core = { path = "../hg-core" }
+hg-net = { path = "../hg-net" }
+hg-sources = { path = "../hg-sources" }
+hg-media = { path = "../hg-media" }
+hg-download = { path = "../hg-download" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+regex.workspace = true
+unicode-normalization.workspace = true
+url.workspace = true
+chrono.workspace = true
+rand.workspace = true
+libc.workspace = true

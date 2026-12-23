@@ -1,0 +1,13 @@
+[package]
+name = "hg-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hg-core = { path = "../hg-core" }
+hg-download = { path = "../hg-download" }
+hg-gui = { path = "../hg-gui" }
+hg-net = { path = "../hg-net" }
+hg-sources = { path = "../hg-sources" }
+serde_json.workspace = true

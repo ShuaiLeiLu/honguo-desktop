@@ -1,0 +1,128 @@
+# Hongguo Drama Rust rewrite: unsigned Windows x64 candidate (FFmpeg bundled).
+name: Rust Windows x64 release candidate
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full frozen source SHA (must match the dispatched ref)
+        type: string
+        default: ''
+      build_only:
+        description: Build/archive only (four-platform cloud release rule)
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  media:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+      - uses: actions/cache@v4
+        id: media-cache
+        with:
+          path: ${{ runner.temp }}/media/artifacts
+          key: rust-windows-media-${{ hashFiles('scripts/build-ffmpeg-source-win.sh', 'scripts/prepare-nv-codec-headers.sh', 'scripts/prepare-amf-headers.sh') }}
+      - uses: actions/cache@v4
+        id: librempeg-cache
+        with:
+          path: ${{ runner.temp }}/librempeg/artifacts
+          key: rust-windows-librempeg-${{ hashFiles('scripts/build-librempeg-source.sh', 'scripts/librempeg-videotoolbox-prototype.patch', 'scripts/prepare-nv-codec-headers.sh', 'scripts/prepare-amf-headers.sh') }}
+      - name: Install Windows media build toolchain
+        if: ${{ steps.media-cache.outputs.cache-hit != 'true' || steps.librempeg-cache.outputs.cache-hit != 'true' }}
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64 make pkg-config
+      - name: Build Windows FFmpeg
+        if: ${{ steps.media-cache.outputs.cache-hit != 'true' }}
+        run: bash scripts/build-ffmpeg-source-win.sh "$RUNNER_TEMP/media" 4
+      - name: Build Windows Librempeg
+        if: ${{ steps.librempeg-cache.outputs.cache-hit != 'true' }}
+        run: bash scripts/build-librempeg-source.sh "$RUNNER_TEMP/librempeg" win-x64 4
+      - name: Combine media artifacts
+        run: |
+          mkdir -p "$RUNNER_TEMP/media-combined"
+          cp -R "$RUNNER_TEMP/media/artifacts/." "$RUNNER_TEMP/media-combined/"
+          cp -R "$RUNNER_TEMP/librempeg/artifacts/." "$RUNNER_TEMP/media-combined/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-windows-media
+          path: ${{ runner.temp }}/media-combined/
+  windows:
+    needs: media
+    runs-on: windows-2022
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+      - name: Verify frozen source identity
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+          DISPATCH_SHA: ${{ github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$SOURCE_SHA" = "$DISPATCH_SHA"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache@v4
+        id: sdk-cache
+        with:
+          path: build/sdk-playback/win32-x64/hongguo-sdk-playback.exe
+          key: rust-windows-sdk-${{ hashFiles('scripts/build-sdk-playback-win.ps1', 'scripts/sdk-playback/**') }}
+      - name: Build Windows SDK playback helper
+        if: ${{ steps.sdk-cache.outputs.cache-hit != 'true' }}
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/build-sdk-playback-win.ps1
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-windows-media
+          path: media
+      - name: Prepare FFmpeg binaries
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path build/ffmpeg | Out-Null; Copy-Item media/bin/* build/ffmpeg/ -Force
+      - name: Build Rust GUI release binary
+        working-directory: rust
+        run: cargo build --release --locked -p hg-gui --target x86_64-pc-windows-msvc
+      - name: Package unsigned portable zip and NSIS setup
+        shell: pwsh
+        env:
+          HG_BINARY: ${{ github.workspace }}\rust\target\x86_64-pc-windows-msvc\release\hg-gui.exe
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            if (Get-Command choco -ErrorAction SilentlyContinue) {
+              choco install nsis -y --no-progress | Out-Null
+            }
+          }
+          if (Test-Path "C:\Program Files (x86)\NSIS") {
+            $env:PATH = "C:\Program Files (x86)\NSIS;$env:PATH"
+          }
+          pwsh -NoProfile -File rust/scripts/package-windows.ps1 -Arch x64
+          $raw = "rust/dist/rust-windows-x64"
+          $stage = "rust/dist/stage-windows-x64"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "$raw/hongguo-downloader-*-win-x64.zip" $stage/
+          $setupFiles = Get-ChildItem "$raw/hongguo-downloader-*-win-x64-setup.exe" -ErrorAction SilentlyContinue
+          if (-not $setupFiles) { throw "NSIS setup exe was not generated" }
+          Copy-Item $setupFiles.FullName $stage/
+          Copy-Item "media/*corresponding-source.tar.gz" $stage/ -ErrorAction SilentlyContinue
+          Set-Content "$stage/SOURCE-SHA.txt" $env:GITHUB_SHA -Encoding ASCII
+          Get-ChildItem $stage -File | Where-Object { $_.Extension -in ".zip", ".exe" -or $_.Name -eq "SOURCE-SHA.txt" } | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Set-Content "$stage/WINDOWS-RELEASE-SHA256SUMS.txt" -Encoding ASCII
+          Get-Content "$stage/WINDOWS-RELEASE-SHA256SUMS.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-windows-candidate
+          path: rust/dist/stage-windows-x64/

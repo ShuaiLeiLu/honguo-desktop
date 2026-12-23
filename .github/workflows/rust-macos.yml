@@ -1,0 +1,142 @@
+# Hongguo Drama Rust rewrite: unsigned / not-notarized macOS arm64 and x64 candidates.
+name: Rust macOS arm64 and x64 unsigned candidates
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full frozen source SHA (must match the dispatched ref)
+        type: string
+        default: ''
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+      - name: Verify frozen source identity
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+          DISPATCH_SHA: ${{ github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$SOURCE_SHA" = "$DISPATCH_SHA"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch == 'arm64' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Ensure pkg-config
+        run: command -v pkg-config >/dev/null || brew install pkg-config
+      - uses: actions/cache@v4
+        id: sdk-cache
+        with:
+          path: build/sdk-playback/darwin-${{ matrix.arch }}/hongguo-sdk-playback
+          key: rust-macos-${{ matrix.arch }}-sdk-${{ hashFiles('scripts/build-sdk-playback-mac.sh', 'scripts/sdk-playback/**') }}
+      - name: Build SDK playback helper
+        if: ${{ steps.sdk-cache.outputs.cache-hit != 'true' }}
+        run: PYTHON="$(command -v python3.11 || command -v python3)" sh scripts/build-sdk-playback-mac.sh "${{ matrix.arch }}"
+      - uses: actions/cache@v4
+        id: media-cache
+        with:
+          path: build/ffmpeg
+          key: rust-macos-${{ matrix.arch }}-media-${{ hashFiles('rust/scripts/setup-ffmpeg-mac.sh', 'scripts/build-ffmpeg-source-mac.sh', 'scripts/build-ffmpeg-source-mac-x64.sh', 'scripts/build-librempeg-source.sh', 'scripts/librempeg-videotoolbox-prototype.patch') }}
+      - name: Build FFmpeg and Librempeg
+        run: bash rust/scripts/setup-ffmpeg-mac.sh "${{ matrix.arch }}"
+      - name: Build Rust GUI release binary
+        env:
+          TARGET: ${{ matrix.arch == 'arm64' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin' }}
+        run: |
+          cd rust
+          cargo build --release --locked -p hg-gui --target "$TARGET"
+          mkdir -p target/release
+          cp "target/$TARGET/release/hg-gui" target/release/hg-gui
+      - name: Package unsigned/not-notarized app, dmg and zip
+        env:
+          ARCH: ${{ matrix.arch }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          bash rust/scripts/package-macos.sh
+          stage="rust/dist/stage-macos-${ARCH}"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp "rust/dist/rust-macos-${ARCH}/Hongguo-"*.dmg "$stage/"
+          cp "rust/dist/rust-macos-${ARCH}/hongguo-downloader-"*.zip "$stage/"
+          for src in "build/ffmpeg/.source-build-${ARCH}/artifacts/"*corresponding-source.tar.gz "build/ffmpeg/.librempeg-build-${ARCH}/artifacts/"*corresponding-source.tar.gz; do
+            [ -f "$src" ] && cp "$src" "$stage/"
+          done
+          printf '%s\n' "$GITHUB_SHA" > "$stage/SOURCE-SHA.txt"
+          (cd "$stage" && shasum -a 256 Hongguo-*.dmg hongguo-downloader-*.zip SOURCE-SHA.txt > "MACOS-${ARCH}-RELEASE-SHA256SUMS.txt")
+          cat "$stage/MACOS-${ARCH}-RELEASE-SHA256SUMS.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-macos-${{ matrix.arch }}-candidate
+          path: rust/dist/stage-macos-${{ matrix.arch }}/
+
+  combine:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-macos-arm64-candidate
+          path: macos-stage
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-macos-x64-candidate
+          path: macos-stage
+      - name: Verify both macOS architectures and generate latest-mac.yml
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+        run: |
+          test "$(cat macos-stage/SOURCE-SHA.txt)" = "$SOURCE_SHA"
+          (cd macos-stage && sha256sum -c MACOS-arm64-RELEASE-SHA256SUMS.txt && sha256sum -c MACOS-x64-RELEASE-SHA256SUMS.txt)
+          python3 - <<'PY'
+          import base64, datetime, hashlib, json, pathlib, re
+
+          pkg = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))
+          version = pkg["version"]
+          pub = re.sub(r"\.0$", "", version)
+          stage = pathlib.Path("macos-stage")
+          files = []
+          for arch in ("arm64", "x64"):
+              name = f"hongguo-downloader-{pub}-mac-{arch}.zip"
+              data = (stage / name).read_bytes()
+              sha512 = base64.b64encode(hashlib.sha512(data).digest()).decode("ascii")
+              files.append((name, sha512, len(data)))
+
+          release_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+          lines = [f"version: {version}", "files:"]
+          for name, sha512, size in files:
+              lines.append(f"  - url: {name}")
+              lines.append(f"    sha512: {sha512}")
+              lines.append(f"    size: {size}")
+          lines.append(f"path: {files[0][0]}")
+          lines.append(f"sha512: {files[0][1]}")
+          lines.append(f"releaseDate: '{release_date}'")
+          (stage / "latest-mac.yml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+          cat macos-stage/latest-mac.yml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-macos-release-candidate
+          path: macos-stage/
