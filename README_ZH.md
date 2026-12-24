@@ -10,7 +10,7 @@
 
 <p align="center">
   基于原版 Electron + React 桌面端全量重构为纯 Rust 原生应用（<code>egui/eframe</code> + 内置 SQLite）。<br>
-  零 Node.js / Electron 运行时依赖 · 完整对齐原版 v10.2.4 全部功能 · 自动无损迁移旧版用户数据。
+  零 Node.js / Electron 运行时依赖 · 完整对齐原版 v10.2.7 全部功能 · 自动无损迁移旧版用户数据。
 </p>
 
 <p align="center">
@@ -20,10 +20,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ShuaiLeiLu/honguo-desktop/releases/latest"><img alt="版本 v10.2.4" src="https://img.shields.io/badge/version-v10.2.4-c8383d?style=flat-square"></a>
+  <a href="https://github.com/ShuaiLeiLu/honguo-desktop/releases/latest"><img alt="版本 v10.2.7" src="https://img.shields.io/badge/version-v10.2.7-c8383d?style=flat-square"></a>
   <img alt="纯 Rust 原生" src="https://img.shields.io/badge/built_with-Rust_%2B_egui-dea584?style=flat-square&logo=rust&logoColor=white">
   <img alt="四平台支持" src="https://img.shields.io/badge/platforms-Mac_arm64%2Fx64_%C2%B7_Win_x64_%C2%B7_Linux_x64-55746b?style=flat-square">
-  <img alt="712 项自动化测试通过" src="https://img.shields.io/badge/tests-712_passing-2f6f62?style=flat-square">
+  <img alt="755 项自动化测试通过" src="https://img.shields.io/badge/tests-755_passing-2f6f62?style=flat-square">
   <a href="LICENSE"><img alt="GPL-3.0 许可证" src="https://img.shields.io/badge/license-GPL--3.0-555555?style=flat-square"></a>
 </p>
 
@@ -49,7 +49,7 @@
 > [!NOTE]
 > **从原版本重构而来**
 >
-> 本 Rust 版本系基于原版 Electron + React + Node.js 桌面项目 **[`jackotom/hongguo-drama`](https://github.com/jackotom/hongguo-drama)**（已完整对齐至 **v10.2.4**）进行的全量纯 Rust 原生重构。
+> 本 Rust 版本系基于原版 Electron + React + Node.js 桌面项目 **[`jackotom/hongguo-drama`](https://github.com/jackotom/hongguo-drama)**（已完整对齐至 **v10.2.7**）进行的全量纯 Rust 原生重构。
 >
 > - **功能与操作 100% 对齐**：原版全部 118 项桌面功能、多源取流与签名协议、账号云同步及桌面交互均已在 [`rust/`](rust/) 工作区中以纯 Rust 完整复现，生产路径零 Node/Electron 运行时依赖。
 > - **旧版数据无缝迁移**：从原版 Electron 升级至 Rust 版时，首次启动自动探测并原子复制旧版 `userData`（`data.json`、`hongguo.db` 及同源 `-wal`/`-shm`、账号会话、来源包等），**绝不修改或删除原版文件**。
@@ -62,9 +62,9 @@
 | 模块 | 核心能力 |
 |---|---|
 | **统一找剧与自定义源** | 在同一界面搜索红果、西饭、河马与自定义播放源；支持分类筛选、热播榜、搜索联想、分享链接 / 19 位剧集 ID 解析、上下季检索，以及自定义源批量导入导出（兼容苹果 CMS V10 XML 与 HLS）。 |
-| **原生播放与沉浸刷剧** | 26 款设备指纹多节点竞速取源、512 MB LRU 渐进式媒体缓存、低延迟流式 PCM 音频回退、后台线程定点数锐化与 Anime4K 2× 超分、**多集合一分组与连续音画无缝拼接**、0.25×–4× 倍速、按剧跳过片头片尾、红果官方 PNG 弹幕表情、关灯模式、5 种竖屏画面铺放（含同源虚化氛围）、播放页与沉浸页双入口小窗模式，以及沉浸刷剧右侧 **「剧集详情与剧评 \| 评论」** 双标签抽屉。 |
-| **红果账号与云端同步** | 支持扫码登录（自动轮询）、手机号短信登录（含上行短信 MFA）与独立隔离窗口自动捕获 Cookie 的官网登录；占位昵称自动从 App 补全；云端观看进度与历史双写同步（防已删记录复活 + 单条/批量删除严格回读核验）、官方收藏夹增删改与移动、我的点赞/预约/消息、发表评论/弹幕与关注创作者。 |
-| **多线程下载与合并** | 多路 HTTP Range 并发分块下载与 CDN 故障切换、后处理背压限流、清晰度选择、可配置 **1–8 路最大并发编码数**、**下载/合并/ByteVC2 显卡硬件编码加速与编码器探测**（`NVENC` / `AMF` / `QSV` / `MediaFoundation` / `VideoToolbox` / `VAAPI` + 自动回退 CPU）、独立与同步弹幕导出（含实时进度/暂停/继续/取消/打开目录）、断链扫描重连、NAS 导出，以及智能快速 / GPU 加速 H.264 兼容整剧 MP4 合并。 |
+| **原生播放与沉浸刷剧** | 26 款设备指纹多节点竞速取源（含 5 节点匿名设备注册容灾）、512 MB LRU 渐进式媒体缓存、低延迟流式 PCM 音频回退、后台线程定点数锐化与 Anime4K 2× 超分、**多集合一分组与连续音画无缝拼接**、0.25×–4× 倍速、按剧跳过片头片尾、红果官方 PNG 弹幕表情、关灯模式、5 种竖屏画面铺放（含同源虚化氛围）、播放页与沉浸页双入口小窗模式、沉浸刷剧锁定本剧自动连播，以及右侧 **「剧集详情与剧评 \| 评论」** 双标签抽屉。 |
+| **红果账号与云端同步** | 支持扫码登录（自动轮询）、手机号短信登录（含上行短信 MFA）与独立隔离窗口自动捕获 Cookie 的官网登录；真实昵称与头像自动从 App 补全；云端观看进度与历史双写同步（防已删记录复活 + 本地删除可选同步删云端 + 单条/批量删除严格回读核验）、官方收藏夹增删改与移动、我的点赞/预约/消息、发表评论/弹幕与关注创作者。 |
+| **多线程下载与合并** | 多路 HTTP Range 并发分块下载与 CDN 故障切换、后处理背压限流、清晰度选择、可配置 **1–8 路最大并发编码数**、**下载/合并/ByteVC2 显卡硬件编码加速与编码器探测**（`NVENC` / `AMF` / `QSV` / `MediaFoundation` / `VideoToolbox` / `VAAPI` + 自动回退 CPU）、独立与同步弹幕导出（含实时进度/暂停/继续/取消/打开目录）、断链扫描重连、NAS 导出，以及智能快速 / GPU 加速 H.264 兼容整剧 MP4 合并（支持**合并前缺集检查与整剧弹幕同步合并**）。 |
 | **跨平台原生桌面能力** | 独立置顶可缩放 OS 画中画悬浮小窗、横竖屏布局、窗口透明度与鼠标穿透、三平台原生全局老板键与穿透热键（Linux X11 / Windows `RegisterHotKey` / macOS Carbon）、三平台原生系统托盘真隐藏与菜单恢复、单实例锁、隐身小窗、播放防休眠、PNG 截图及一键播放诊断。 |
 | **三语界面与便捷更新** | 自动跟随系统语言（**简体中文 / 繁體中文 / English**），静态与动态消息全覆盖；内置检查更新支持官网镜像（`jaoktom.cv`）与 GitHub Release 双入口，以及 macOS 未签名自替换与 Windows 便携版安全替换。 |
 

@@ -53,6 +53,151 @@ fn proxy_mode(proxy_config: &ProxyConfig, settings: &Value) -> ProxyMode {
     }
 }
 
+const PLAYBACK_TEST_SAMPLE_TTL_MS: i64 = 10 * 60 * 1000;
+
+fn current_parent_pid() -> u32 {
+    #[cfg(unix)]
+    {
+        let ppid = unsafe { libc::getppid() };
+        if ppid > 0 {
+            ppid as u32
+        } else {
+            0
+        }
+    }
+    #[cfg(windows)]
+    {
+        windows_parent_pid()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        0
+    }
+}
+
+#[cfg(windows)]
+fn windows_parent_pid() -> u32 {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    let current = std::process::id();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot.is_null() || snapshot == (-1isize as *mut c_void) {
+            return 0;
+        }
+        let mut entry: ProcessEntry32W = std::mem::zeroed();
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        let mut parent = 0u32;
+        let mut ok = Process32FirstW(snapshot, &mut entry);
+        while ok != 0 {
+            if entry.th32_process_id == current {
+                parent = entry.th32_parent_process_id;
+                break;
+            }
+            ok = Process32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+        parent
+    }
+}
+
+fn playback_sample_is_fresh(sample: &Value, now: i64) -> bool {
+    sample
+        .get("expiresAt")
+        .and_then(Value::as_i64)
+        .map(|expires_at| expires_at > now)
+        .unwrap_or(false)
+}
+
+fn cached_playback_test_sample(
+    numeric_cache: Option<&Value>,
+    web_cache: Option<&Value>,
+    allow_web_token: bool,
+    now: i64,
+) -> Option<Value> {
+    if let Some(sample) = numeric_cache.filter(|sample| playback_sample_is_fresh(sample, now)) {
+        return Some(sample.clone());
+    }
+    if allow_web_token {
+        if let Some(sample) = web_cache.filter(|sample| playback_sample_is_fresh(sample, now)) {
+            return Some(sample.clone());
+        }
+    }
+    None
+}
+
+fn is_numeric_playback_series_id(value: &str) -> bool {
+    (4..=30).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_numeric_playback_vid(value: &str) -> bool {
+    (1..=30).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn playback_test_episodes(detail: &Value) -> Vec<Value> {
+    match detail {
+        Value::Array(items) => items.clone(),
+        Value::Object(_) => jarr(detail, "episodes"),
+        _ => Vec::new(),
+    }
+}
+
+fn resolve_playback_test_episodes<S, W>(
+    allow_web_token: bool,
+    standard: S,
+    web_fallback: W,
+) -> Vec<Value>
+where
+    S: FnOnce() -> Result<Value, String>,
+    W: FnOnce() -> Result<Value, String>,
+{
+    let detail = match standard() {
+        Ok(value) => Some(value),
+        Err(_) if allow_web_token => web_fallback().ok(),
+        Err(_) => None,
+    };
+    detail
+        .as_ref()
+        .map(playback_test_episodes)
+        .unwrap_or_default()
+}
+
+fn pick_playback_test_vid(episodes: &[Value], allow_web_token: bool) -> Option<(String, bool)> {
+    let episode = episodes
+        .iter()
+        .find(|ep| !jstr(ep, "vid").is_empty() && !jbool(ep, "locked", false))
+        .or_else(|| episodes.first())?;
+    let vid = jstr(episode, "vid");
+    if vid.is_empty() {
+        return None;
+    }
+    let numeric = is_numeric_playback_vid(&vid);
+    if !numeric && !allow_web_token {
+        return None;
+    }
+    Some((vid, numeric))
+}
+
 fn sync_max_concurrent_transcodes(settings: &Value) {
     let normalized = hg_core::download_codec::normalize_max_concurrent_transcodes(
         settings.get("max_concurrent_transcode"),
@@ -387,6 +532,8 @@ pub struct LiveBackend {
     web_login: WebLoginSession,
     power: hg_desktop::power::PowerController,
     hardware_detect_cache: Mutex<HashMap<String, HardwareEncoderDetection>>,
+    playback_test_sample: Mutex<Option<Value>>,
+    playback_web_test_sample: Mutex<Option<Value>>,
 }
 
 fn web_login_poll_result<F>(event: Option<WebLoginEvent>, is_open: bool, complete: F) -> Value
@@ -495,7 +642,7 @@ impl LiveBackend {
         );
         let rt_ann = Arc::clone(&runtime);
         let announcement = SharedAnnouncementService::new(
-            "10.2.4",
+            "10.2.7",
             Arc::new(NetAnnouncementTransport {
                 proxy: ProxyMode::System,
             }),
@@ -537,14 +684,14 @@ impl LiveBackend {
             Arc::new(ReqwestUpdateHttpClient::new(ProxyMode::System));
         let update_backend = Arc::new(LiveUpdateBackend {
             http: http.clone(),
-            current_version: "10.2.4".into(),
+            current_version: "10.2.7".into(),
             temp_dir: dir.join("updates"),
             latest_release: Mutex::new(None),
         });
         let rt_is_enabled = Arc::clone(&runtime);
         let update_service = UpdateService::new(UpdateServiceOptions {
             http: http.clone(),
-            current_version: "10.2.4".into(),
+            current_version: "10.2.7".into(),
             is_preview: false,
             is_packaged: true,
             platform: platform().to_string(),
@@ -573,7 +720,8 @@ impl LiveBackend {
                 }
             }),
             now_ms: Box::new(now_ms),
-        });
+        })
+        .with_ppid(current_parent_pid());
         let rt_inst_enabled = Arc::clone(&runtime);
         let shell_for_update = ShellService::new(Arc::new(CommandShellBackend::current_platform()));
         let _ = &shell_for_update;
@@ -598,7 +746,7 @@ impl LiveBackend {
         };
         let update_installer = UpdateInstaller::new(UpdateInstallerOptions {
             backend: update_backend.clone(),
-            current_version: "10.2.4".into(),
+            current_version: "10.2.7".into(),
             is_enabled: Box::new(move || {
                 jbool(
                     &rt_inst_enabled.snapshot_settings_for_closure(),
@@ -647,6 +795,8 @@ impl LiveBackend {
             web_login: WebLoginSession::new(),
             power: hg_desktop::power::PowerController::with_system(),
             hardware_detect_cache: Mutex::new(HashMap::new()),
+            playback_test_sample: Mutex::new(None),
+            playback_web_test_sample: Mutex::new(None),
         };
         backend.restore_boss_shortcut();
         backend.restore_passthrough_shortcut();
@@ -1335,7 +1485,7 @@ impl Default for LiveBackend {
 impl Backend for LiveBackend {
     fn app_info(&self) -> Value {
         json!({
-            "version": "10.2.4",
+            "version": "10.2.7",
             "appName": "红果短剧",
             "brand": "红果短剧",
             "preview": false,
@@ -2405,7 +2555,7 @@ impl Backend for LiveBackend {
                     && (!jbool(&installer, "downloaded", false) || !version_matches);
                 json!({
                     "success": true,
-                    "currentVersion": "10.2.4",
+                    "currentVersion": "10.2.7",
                     "downloadPageUrl": hg_core::update::DOWNLOAD_PAGE_URL,
                     "hasUpdate": has_update,
                     "version": release.as_ref().map(|r| r.version.clone()).unwrap_or_default(),
@@ -2923,13 +3073,17 @@ impl Backend for LiveBackend {
                     || id == "app_race"
                     || id == "web"
                 {
-                    let vid = jstr(args, "vid");
-                    if vid.is_empty() {
-                        json!({"id": id, "status": "ok", "quality": "服务可用", "elapsedMs": now_ms() - started, "error": ""})
+                    let vid_arg = jstr(args, "vid");
+                    let series_id_arg = jstr(args, "series_id");
+                    let resolved_sample = if vid_arg.is_empty() {
+                        self.pick_playback_test_sample(&id)
                     } else {
+                        Some(json!({"seriesId": series_id_arg, "vid": vid_arg}))
+                    };
+                    if let Some(sample) = resolved_sample {
                         let res = self.resolve_episode_play(
-                            &jstr(args, "series_id"),
-                            &vid,
+                            &jstr(&sample, "seriesId"),
+                            &jstr(&sample, "vid"),
                             &jstr(args, "quality"),
                         );
                         if jbool(&res, "success", false) {
@@ -2937,6 +3091,8 @@ impl Backend for LiveBackend {
                         } else {
                             json!({"id": id, "status": "failed", "quality": "", "elapsedMs": now_ms() - started, "error": jstr(&res, "error")})
                         }
+                    } else {
+                        json!({"id": id, "status": "failed", "quality": "", "elapsedMs": now_ms() - started, "error": "无法获取测试剧集样本，请检查网络连接"})
                     }
                 } else {
                     let settings = self.settings_snapshot();
@@ -3636,6 +3792,97 @@ impl LiveBackend {
             .unwrap_or_else(|| json!({"label": "默认设备", "rotations": 0}))
     }
 
+    fn pick_playback_test_sample(&mut self, source_id: &str) -> Option<Value> {
+        if self.is_offline() {
+            return None;
+        }
+        let allow_web_token = source_id == "web";
+        let now = now_ms();
+        let cached = {
+            let numeric = self
+                .playback_test_sample
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let web = if allow_web_token {
+                self.playback_web_test_sample
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+            } else {
+                None
+            };
+            cached_playback_test_sample(numeric.as_ref(), web.as_ref(), allow_web_token, now)
+        };
+        if let Some(sample) = cached {
+            return Some(sample);
+        }
+        let settings = self.settings_snapshot();
+        let allow_trusted_dns = self.proxy_config.resolve(Some(&settings)).mode == "direct";
+        let loaders: [(&str, Option<&str>, bool); 3] = [
+            ("hot-drama", None, false),
+            ("real-drama", None, false),
+            ("hot-drama", Some("web"), allow_trusted_dns),
+        ];
+        let mut candidates: Vec<Value> = Vec::new();
+        for (category, channel, trusted) in loaders {
+            let options = hg_sources::discover::BrowseOptions {
+                source: "hongguo",
+                category,
+                genre: "",
+                page: 1,
+                force_refresh: false,
+                catalog_channel: channel,
+                catalog_scope: "default",
+                allow_trusted_dns: trusted,
+                proxy_startup_fallback: false,
+            };
+            let result = hg_sources::discover::browse_list(&options, Some(&settings));
+            candidates = jarr(&result, "results")
+                .into_iter()
+                .filter(|item| is_numeric_playback_series_id(&jstr(item, "series_id")))
+                .take(5)
+                .collect();
+            if !candidates.is_empty() {
+                break;
+            }
+        }
+        for candidate in candidates {
+            let sid = jstr(&candidate, "series_id");
+            let episodes = resolve_playback_test_episodes(
+                allow_web_token,
+                || self.load_series_detail(&sid),
+                || {
+                    hg_sources::hongguo::fetch_episode_list_from_web_with_deadline(
+                        &self.guarded_transport(),
+                        &sid,
+                        Some(now_ms() + 10_000),
+                    )
+                },
+            );
+            let Some((vid, numeric)) = pick_playback_test_vid(&episodes, allow_web_token) else {
+                continue;
+            };
+            let sample = json!({
+                "seriesId": sid,
+                "vid": vid,
+                "expiresAt": now + PLAYBACK_TEST_SAMPLE_TTL_MS,
+            });
+            let mut slot = if numeric {
+                self.playback_test_sample
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+            } else {
+                self.playback_web_test_sample
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+            };
+            *slot = Some(sample.clone());
+            return Some(sample);
+        }
+        None
+    }
+
     fn win_updater_instance(&self) -> WinPortableUpdater {
         if let Ok(mut guard) = self.win_updater.lock() {
             if let Some(existing) = guard.clone() {
@@ -3643,27 +3890,34 @@ impl LiveBackend {
             }
             let env: HashMap<String, String> = std::env::vars().collect();
             let rt_enabled = Arc::clone(&self.runtime);
-            let updater = WinPortableUpdater::new(WinPortableUpdaterOptions {
-                http: Arc::new(ReqwestUpdateHttpClient::new(ProxyMode::System)),
-                current_version: "10.2.4".into(),
-                is_enabled: Box::new(move || {
-                    jbool(
-                        &rt_enabled.snapshot_settings_for_closure(),
-                        "app_updates_enabled",
-                        true,
-                    )
-                }),
-                install_blocker: Box::new(|| String::new()),
-                emit: Box::new(|_| {}),
-                env,
-                pid: std::process::id(),
-                platform: platform().to_string(),
-                quit_app: Arc::new(|| std::process::exit(0)),
-                runner: Arc::new(hg_desktop::system::SystemCommandRunner),
-                relaunch: true,
-                temp_dir: data_dir().join("updates"),
-                now_ms: Box::new(now_ms),
-            });
+            let exec_path = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let updater = WinPortableUpdater::new_with_context(
+                WinPortableUpdaterOptions {
+                    http: Arc::new(ReqwestUpdateHttpClient::new(ProxyMode::System)),
+                    current_version: "10.2.7".into(),
+                    is_enabled: Box::new(move || {
+                        jbool(
+                            &rt_enabled.snapshot_settings_for_closure(),
+                            "app_updates_enabled",
+                            true,
+                        )
+                    }),
+                    install_blocker: Box::new(|| String::new()),
+                    emit: Box::new(|_| {}),
+                    env,
+                    pid: std::process::id(),
+                    platform: platform().to_string(),
+                    quit_app: Arc::new(|| std::process::exit(0)),
+                    runner: Arc::new(hg_desktop::system::SystemCommandRunner),
+                    relaunch: true,
+                    temp_dir: data_dir().join("updates"),
+                    now_ms: Box::new(now_ms),
+                },
+                exec_path,
+                current_parent_pid(),
+            );
             *guard = Some(updater.clone());
             return updater;
         }
@@ -3771,7 +4025,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut backend = LiveBackend::with_data_dir(dir.clone());
         let info = backend.app_info();
-        assert_eq!(jstr(&info, "version"), "10.2.4");
+        assert_eq!(jstr(&info, "version"), "10.2.7");
 
         let saved = backend
             .save_settings(&json!({"download_quality": "1080p", "tray_enabled": true}))
@@ -4015,9 +4269,9 @@ mod tests {
         let dir = temp_backend_dir("version-settings");
         let mut backend = LiveBackend::with_data_dir(dir.clone());
 
-        assert_eq!(jstr(&backend.app_info(), "version"), "10.2.4");
+        assert_eq!(jstr(&backend.app_info(), "version"), "10.2.7");
         let status = backend.update_action("status", &json!({}));
-        assert_eq!(status["currentVersion"], "10.2.4");
+        assert_eq!(status["currentVersion"], "10.2.7");
         assert_eq!(
             status["downloadPageUrl"],
             hg_core::update::DOWNLOAD_PAGE_URL
@@ -4035,7 +4289,7 @@ mod tests {
         let captured = Arc::clone(&opened);
         backend.update_service = UpdateService::new(UpdateServiceOptions {
             http: Arc::new(ReqwestUpdateHttpClient::new(ProxyMode::System)),
-            current_version: "10.2.4".into(),
+            current_version: "10.2.7".into(),
             is_preview: false,
             is_packaged: true,
             platform: platform().to_string(),
@@ -4767,5 +5021,367 @@ mod tests {
             }
             Err(message) => assert!(!message.is_empty()),
         }
+    }
+
+    #[test]
+    fn live_backend_merge_inspect_reports_coverage_and_danmaku() {
+        let _guard = backend_test_guard();
+        let dir = temp_backend_dir("merge-inspect");
+        let mut backend = LiveBackend::with_data_dir(dir.clone());
+        let sid = "7400000000000000099";
+        let title = "合并测试剧";
+        let media_dir = dir.join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let now = now_ms();
+        let mut tasks: Vec<Value> = Vec::new();
+        for index in 1..=4i64 {
+            let path = media_dir.join(format!("合并测试剧 第{index:03}集.mp4"));
+            std::fs::write(&path, vec![7u8; 110_000]).unwrap();
+            let path_text = path.display().to_string();
+            if index <= 2 {
+                hg_core::offline_extras::save_offline_extras(
+                    &path_text,
+                    Some(&json!([{"time": 1.0, "text": "测试弹幕"}])),
+                    None,
+                    None,
+                )
+                .unwrap();
+            }
+            tasks.push(json!({
+                "id": format!("task-{index}"),
+                "status": "completed",
+                "savePath": path_text,
+                "startTime": now - 300_000,
+                "endTime": now + 300_000,
+                "hongguoInfo": {
+                    "series_id": sid,
+                    "series_title": title,
+                    "vid_index": index,
+                    "vid": format!("70000000000000{index:03}"),
+                },
+                "progress": 100,
+                "totalBytes": 110_000,
+                "receivedBytes": 110_000,
+            }));
+        }
+        for (index, status) in [(5i64, "downloading"), (6, "queued")] {
+            tasks.push(json!({
+                "id": format!("task-{index}"),
+                "status": status,
+                "hongguoInfo": {
+                    "series_id": sid,
+                    "series_title": title,
+                    "vid_index": index,
+                    "vid": format!("70000000000000{index:03}"),
+                },
+                "progress": 10,
+            }));
+        }
+        {
+            let mut state = backend
+                .runtime
+                .inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            state.queue.tasks = tasks;
+            state.merge_tasks.clear();
+            state.registry = vec![json!({
+                "series_id": sid,
+                "series_title": title,
+                "total": 6,
+                "episodes": [],
+            })];
+        }
+
+        let coverage = backend.merge_action("inspect", &json!({"seriesId": sid}));
+        assert_eq!(coverage["success"], true, "{coverage}");
+        assert_eq!(coverage["seriesId"], sid);
+        assert_eq!(coverage["seriesTitle"], title);
+        assert_eq!(coverage["downloadedCount"], 4);
+        assert_eq!(coverage["expectedTotal"], 6);
+        assert_eq!(coverage["missingEpisodes"], json!([5, 6]));
+        assert_eq!(coverage["missingSummary"], "第 5–6 集");
+        assert_eq!(coverage["pendingCount"], 2);
+        assert_eq!(coverage["danmakuCount"], 2);
+
+        let snake = backend.merge_action("inspect", &json!({"series_id": sid}));
+        assert_eq!(snake["success"], true, "{snake}");
+        assert_eq!(snake["downloadedCount"], 4);
+        let empty = backend.merge_action("inspect", &json!({}));
+        assert_eq!(
+            empty,
+            json!({"success": false, "error": "请选择要合并的短剧"})
+        );
+
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_backend_merge_danmaku_records_counts_after_merge() {
+        let dir = temp_backend_dir("merge-danmaku");
+        let sid = "7400000000000000098";
+        let title = "弹幕合并测试剧";
+        let ep1 = dir.join("ep1.mp4");
+        let ep2 = dir.join("ep2.mp4");
+        std::fs::write(&ep1, b"mp4").unwrap();
+        std::fs::write(&ep2, b"mp4").unwrap();
+        let ep1_text = ep1.display().to_string();
+        let ep2_text = ep2.display().to_string();
+        hg_core::offline_extras::save_offline_extras(
+            &ep1_text,
+            Some(&json!([
+                {"time": 2.5, "text": "第一集弹幕A"},
+                {"time": 10.0, "text": "第一集弹幕B"}
+            ])),
+            None,
+            None,
+        )
+        .unwrap();
+        hg_core::offline_extras::save_offline_extras(
+            &ep2_text,
+            Some(&json!([{"time": 5.0, "text": "第二集弹幕"}])),
+            None,
+            None,
+        )
+        .unwrap();
+        let output = dir.join("弹幕合并测试剧_合集.mp4");
+        let output_text = output.display().to_string();
+        let entries = vec![
+            hg_core::offline_extras::MergeEpisodeEntry {
+                vid_index: 1,
+                path: ep1_text,
+            },
+            hg_core::offline_extras::MergeEpisodeEntry {
+                vid_index: 2,
+                path: ep2_text,
+            },
+        ];
+        let mut task = json!({
+            "seriesId": sid,
+            "seriesTitle": title,
+            "output": output_text,
+            "episodeDurations": [60.0, 45.0],
+        });
+        crate::live_runtime::apply_merged_danmaku(&mut task, &entries);
+        assert_eq!(task["danmakuMergedCount"], 3);
+        assert_eq!(task["danmakuMatchedEpisodes"], 2);
+        let danmaku_path = hg_core::offline_extras::sidecar_paths_for(&output_text).danmaku_path;
+        assert_eq!(task["danmakuOutput"], danmaku_path);
+        assert_eq!(task["danmakuWarning"], "");
+        assert!(Path::new(&danmaku_path).is_file());
+        let loaded = hg_core::offline_extras::load_offline_extras(&output_text, "danmaku");
+        let danmaku = loaded.danmaku.unwrap();
+        assert_eq!(danmaku["merged"], true);
+        assert_eq!(danmaku["items"][0]["time"], 2.5);
+        assert_eq!(danmaku["items"][1]["time"], 10.0);
+        assert_eq!(danmaku["items"][2]["time"], 65.0);
+
+        let mut without_danmaku = json!({
+            "seriesId": sid,
+            "seriesTitle": title,
+            "output": output_text,
+            "episodeDurations": [10.0],
+        });
+        let no_entries = vec![hg_core::offline_extras::MergeEpisodeEntry {
+            vid_index: 3,
+            path: dir.join("ep3.mp4").display().to_string(),
+        }];
+        crate::live_runtime::apply_merged_danmaku(&mut without_danmaku, &no_entries);
+        assert_eq!(without_danmaku["danmakuMergedCount"], 0);
+        assert_eq!(without_danmaku["danmakuOutput"], "");
+        assert_eq!(
+            without_danmaku["danmakuWarning"],
+            "所选分集暂无可合并的本地弹幕"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_backend_playback_test_sample_distinguishes_web_and_numeric_sources() {
+        let numeric_vid = "7000000000000000123";
+        let web_vid = "v1234567890_abcdefgh";
+        let numeric_episode = json!({"vid": numeric_vid, "locked": false});
+        let web_episode = json!({"vid": web_vid, "locked": false});
+
+        assert_eq!(
+            pick_playback_test_vid(std::slice::from_ref(&numeric_episode), false),
+            Some((numeric_vid.to_string(), true))
+        );
+        assert_eq!(
+            pick_playback_test_vid(std::slice::from_ref(&numeric_episode), true),
+            Some((numeric_vid.to_string(), true))
+        );
+        assert_eq!(
+            pick_playback_test_vid(std::slice::from_ref(&web_episode), false),
+            None
+        );
+        assert_eq!(
+            pick_playback_test_vid(std::slice::from_ref(&web_episode), true),
+            Some((web_vid.to_string(), false))
+        );
+        assert_eq!(
+            pick_playback_test_vid(
+                &[
+                    json!({"vid": numeric_vid, "locked": true}),
+                    json!({"vid": "7000000000000000124", "locked": false}),
+                ],
+                false
+            ),
+            Some(("7000000000000000124".to_string(), true))
+        );
+
+        let now = 1_000_000i64;
+        let numeric_sample = json!({
+            "seriesId": "7000000000000000001",
+            "vid": numeric_vid,
+            "expiresAt": now + 60_000,
+        });
+        let web_sample = json!({
+            "seriesId": "7000000000000000002",
+            "vid": web_vid,
+            "expiresAt": now + 60_000,
+        });
+        assert_eq!(
+            cached_playback_test_sample(Some(&numeric_sample), Some(&web_sample), false, now),
+            Some(numeric_sample.clone())
+        );
+        assert_eq!(
+            cached_playback_test_sample(None, Some(&web_sample), false, now),
+            None
+        );
+        assert_eq!(
+            cached_playback_test_sample(None, Some(&web_sample), true, now),
+            Some(web_sample.clone())
+        );
+        assert_eq!(
+            cached_playback_test_sample(Some(&json!({"expiresAt": now})), None, false, now),
+            None
+        );
+
+        let web_detail = json!({"episodes": [web_episode.clone()]});
+        let mut fallback_called = false;
+        let episodes = resolve_playback_test_episodes(
+            false,
+            || Err("standard failed".to_string()),
+            || {
+                fallback_called = true;
+                Ok(web_detail.clone())
+            },
+        );
+        assert!(episodes.is_empty());
+        assert!(!fallback_called);
+
+        let mut fallback_called = false;
+        let episodes = resolve_playback_test_episodes(
+            true,
+            || Err("standard failed".to_string()),
+            || {
+                fallback_called = true;
+                Ok(web_detail.clone())
+            },
+        );
+        assert_eq!(episodes, vec![web_episode]);
+        assert!(fallback_called);
+
+        let mut fallback_called = false;
+        let episodes = resolve_playback_test_episodes(
+            true,
+            || Ok(json!({"episodes": [numeric_episode]})),
+            || {
+                fallback_called = true;
+                Ok(web_detail)
+            },
+        );
+        assert_eq!(episodes.len(), 1);
+        assert!(!fallback_called);
+    }
+
+    #[test]
+    fn live_backend_account_status_and_history_expose_avatar() {
+        let _guard = backend_test_guard();
+        let dir = temp_backend_dir("account-avatar");
+        let mut backend = LiveBackend::with_data_dir(dir.clone());
+        let avatar = "https://p3-reading.byteimg.com/img/tos-cn-i-0000/avatar~tplv-obj.image";
+
+        struct AvatarMockTransport {
+            avatar: String,
+        }
+        impl TestAccountHttpTransport for AvatarMockTransport {
+            fn send(
+                &self,
+                request: &TestAccountHttpRequest,
+            ) -> Result<TestAccountHttpResponse, TestAccountTransportError> {
+                let ok = |body: Value| {
+                    Ok(TestAccountHttpResponse {
+                        status: 200,
+                        headers: HashMap::new(),
+                        body: body.to_string().into_bytes(),
+                    })
+                };
+                let url = request.url.as_str();
+                if url.contains("/passport/account/info/v2/") {
+                    return ok(json!({
+                        "code": 0,
+                        "data": {"user_id_str": "1234567890123456789", "name": "测试账号"}
+                    }));
+                }
+                if url.contains("/reading/user/info/v1/") {
+                    return ok(json!({
+                        "code": 0,
+                        "data": {"user_info": {
+                            "user_id_str": "1234567890123456789",
+                            "user_name": "测试账号",
+                            "user_avatar": self.avatar,
+                        }}
+                    }));
+                }
+                if url.contains("/reading/user/profile/get/v") {
+                    return ok(json!({
+                        "code": 0,
+                        "data": {"user_info": {
+                            "user_id_str": "1234567890123456789",
+                            "screen_name": "测试账号",
+                            "avatar_url": self.avatar,
+                        }}
+                    }));
+                }
+                if url.contains("/read_history/list/") {
+                    return ok(json!({"code": 0, "data": {"data_list": []}}));
+                }
+                if url.contains("/read_progress/list/") {
+                    return ok(json!({"code": 0, "data": {"video_data": []}}));
+                }
+                Err(TestAccountTransportError::code(
+                    "UNEXPECTED",
+                    format!("Unexpected account request: {url}"),
+                ))
+            }
+        }
+
+        let mut service = AccountService::with_transport(
+            dir.join("mock-account-session.json"),
+            Box::new(MemorySafeStorage),
+            Arc::new(AvatarMockTransport {
+                avatar: avatar.to_string(),
+            }),
+        );
+        service.complete_web_login("sessionid=fixture").unwrap();
+        backend.account = Mutex::new(Some(service));
+
+        let history = backend.account_action("history", &json!({"refresh": true}));
+        assert_eq!(history["success"], true, "{history}");
+        assert_eq!(history["signedIn"], true);
+        assert_eq!(history["account"]["nickname"], "测试账号");
+        assert_eq!(history["account"]["avatar"], avatar);
+
+        let status = backend.account_status();
+        assert_eq!(status["success"], true, "{status}");
+        assert_eq!(status["signedIn"], true);
+        assert_eq!(status["account"]["avatar"], avatar);
+
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -156,7 +156,17 @@ export default function AppUpdateNotice({ currentVersion, onStatusChange } = {})
 
   if (!visible) return null;
   const hasPrimaryAction = Boolean(version || downloaded);
-  const title = checking ? '正在检查更新…' : installing ? '正在重启安装…' : downloaded ? `新版 v${version} 已下载` : downloading ? `正在下载 v${version}` : version ? `发现新版本 v${version}` : '检查更新';
+  const title = checking
+    ? t('正在检查更新…')
+    : installing
+      ? t('正在重启安装…')
+      : downloaded
+        ? t('新版 v{0} 已下载', [version])
+        : downloading
+          ? t('正在下载 v{0}', [version])
+          : version
+            ? t('发现新版本 v{0}', [version])
+            : t('检查更新');
   const description = checking
     ? t('正在查询正式新版，请稍候。')
     : installing

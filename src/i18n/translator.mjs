@@ -22,7 +22,15 @@ const patterns = Object.entries(templates).map(([key, value]) => {
 function translate(value, values) {
   if (typeof value !== 'string' || value.length > 4096) return value;
   const key = normalize(value);
-  if (values !== undefined) return formatMessage(english[key] ?? templates[value] ?? templates[key] ?? value, values);
+  if (values !== undefined) {
+    const exact = Object.hasOwn(english, value) ? english[value]
+      : Object.hasOwn(english, key) ? english[key]
+      : Object.hasOwn(templates, value) ? templates[value]
+      : Object.hasOwn(templates, key) ? templates[key]
+      : value;
+    return formatMessage(exact, values);
+  }
+  if (Object.hasOwn(english, value)) return english[value];
   if (Object.hasOwn(english, key)) return (value.match(/^\s+/)?.[0] ? ' ' : '') + english[key] + (value.match(/\s+$/)?.[0] ? ' ' : '');
   for (const { regex, ids, value: translation } of patterns) {
     const match = key.match(regex);

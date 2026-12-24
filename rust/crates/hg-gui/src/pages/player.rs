@@ -11,8 +11,8 @@ use crate::pages::{
     text_field,
 };
 use crate::player::{
-    picture_mode_hint, picture_mode_label, CleanupReport, ClockSyncAction, GroupMovieClipInfo,
-    PlaybackStatus, PlayerState,
+    picture_mode_hint, picture_mode_label, same_media_url, CleanupReport, ClockSyncAction,
+    GroupMovieClipInfo, PlaybackStatus, PlayerState,
 };
 use crate::theme::Palette;
 use crate::util::{
@@ -35,6 +35,20 @@ pub(crate) fn next_request_id(prefix: &str) -> String {
 pub(crate) fn is_hongguo_numeric_series(series_id: &str) -> bool {
     let trimmed = series_id.trim();
     (6..=30).contains(&trimmed.len()) && trimmed.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Compare cached active media against the next URL, treating empty cache as a
+/// miss and delegating non-empty URLs to `same_media_url`.
+fn same_cached_media_url(cached: &str, next: &str) -> bool {
+    !cached.is_empty() && same_media_url(cached, next)
+}
+
+/// Options sent to `merge_action` from the player merge dialog.
+pub(crate) fn player_merge_options(delete_sources: bool, merge_danmaku: bool) -> Value {
+    json!({
+        "deleteSources": delete_sources,
+        "mergeDanmaku": merge_danmaku,
+    })
 }
 
 pub(crate) fn parse_group_size(text: &str) -> Option<usize> {
@@ -189,6 +203,8 @@ pub struct PlayerUiState {
     pub texture_frame_ms: i64,
     pub video_stream: Option<Box<dyn VideoStream>>,
     pub video_key: String,
+    pub video_media_url: String,
+    pub video_rate: f32,
     pub stream_fallback: bool,
     pub last_tick: Instant,
     pub intro_input: String,
@@ -236,6 +252,8 @@ impl Default for PlayerUiState {
             texture_frame_ms: 0,
             video_stream: None,
             video_key: String::new(),
+            video_media_url: String::new(),
+            video_rate: 0.0,
             stream_fallback: false,
             last_tick: Instant::now(),
             intro_input: String::new(),
@@ -320,6 +338,8 @@ impl PlayerUiState {
             stream.stop();
         }
         self.video_key.clear();
+        self.video_media_url.clear();
+        self.video_rate = 0.0;
         self.stream_fallback = false;
         self.reset_stream_tracking();
     }
@@ -489,7 +509,9 @@ impl HgGuiApp {
             || lower.starts_with("https://")
             || lower.starts_with("hongguo-stream://");
         if !remote {
-            if self.player_ui.prepare_key != path || self.player_ui.prepare_handle.is_some() {
+            if !same_cached_media_url(&self.player_ui.prepare_key, &path)
+                || self.player_ui.prepare_handle.is_some()
+            {
                 // Cancel any pending remote preparation left from a previous episode.
                 self.player_ui.cancel_prepare();
                 self.player_ui.prepare_key = path.clone();
@@ -506,7 +528,7 @@ impl HgGuiApp {
             }
             return;
         }
-        if self.player_ui.prepare_key != path {
+        if !same_cached_media_url(&self.player_ui.prepare_key, &path) {
             self.player_ui.cancel_prepare();
             self.player_ui.prepare_key = path.clone();
             self.player.begin_prepare();
@@ -565,10 +587,10 @@ impl HgGuiApp {
         let path = self.player.current_media_path().unwrap_or_default();
         let rate = self.player.rate;
         let key = format!("{path}:{rate:.3}");
-        let mut restart = force_restart
-            || self.player_ui.video_stream.is_none()
-            || self.player_ui.video_key != key;
-        if self.player_ui.stream_fallback && self.player_ui.video_key == key && !force_restart {
+        let same_url = same_cached_media_url(&self.player_ui.video_media_url, &path);
+        let same_rate = same_url && (self.player_ui.video_rate - rate).abs() < 0.0005;
+        let mut restart = force_restart || self.player_ui.video_stream.is_none() || !same_rate;
+        if self.player_ui.stream_fallback && same_rate && !force_restart {
             restart = false;
         }
         if restart {
@@ -584,6 +606,8 @@ impl HgGuiApp {
                 Ok(stream) => {
                     self.player_ui.video_stream = Some(stream);
                     self.player_ui.video_key = key;
+                    self.player_ui.video_media_url = path;
+                    self.player_ui.video_rate = rate;
                     self.player_ui.stream_fallback = false;
                     self.player_ui.reset_stream_tracking();
                 }
@@ -591,6 +615,8 @@ impl HgGuiApp {
                     // Engines without continuous decoding (headless tests) fall
                     // back to periodic frame extraction.
                     self.player_ui.video_key = key;
+                    self.player_ui.video_media_url = path;
+                    self.player_ui.video_rate = rate;
                     self.player_ui.stream_fallback = true;
                     self.player_ui.reset_stream_tracking();
                 }
@@ -2095,6 +2121,23 @@ impl HgGuiApp {
         let _ = has_texture;
     }
 
+    /// Toggle autoplay from the player keyboard shortcut. Returns `false`
+    /// without changing state when invoked from immersive mode.
+    pub(crate) fn toggle_player_auto_next_shortcut(&mut self, immersive: bool) -> bool {
+        if immersive {
+            return false;
+        }
+        self.player.auto_next = !self.player.auto_next;
+        let message = translate(if self.player.auto_next {
+            "已开启自动连播"
+        } else {
+            "已关闭自动连播"
+        });
+        self.player.toast = message;
+        self.player.toast_at_ms = now_ms();
+        true
+    }
+
     pub(crate) fn player_page(
         &mut self,
         ui: &mut egui::Ui,
@@ -2105,6 +2148,16 @@ impl HgGuiApp {
         if self.player.series_id.is_empty() {
             self.player_empty_library(ui, ctx, p, cmds);
             return;
+        }
+        if self.page == Page::Player
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|i| i.key_pressed(egui::Key::A))
+        {
+            // `handle_player_shortcuts` already toggled `auto_next` earlier this
+            // frame; undo and re-apply through the shared helper so the toast
+            // wording matches v10.2.6.
+            self.player.auto_next = !self.player.auto_next;
+            self.toggle_player_auto_next_shortcut(false);
         }
         if let Some(id) = self.player.pending_release_movie_id.take() {
             if !id.is_empty() {
@@ -3306,6 +3359,7 @@ impl HgGuiApp {
                     self.player_ui.notice.clear();
                     self.player_ui.texture = None;
                     self.player_ui.last_episode = self.player.current_index;
+                    self.player.reset_completion_handled();
                     self.player.paused = false;
                     self.player_sync_audio();
                 }
@@ -3354,6 +3408,7 @@ impl HgGuiApp {
         if self.player.merge_dialog_open {
             let open = self.player.merge_dialog_open;
             let mut delete_sources = self.player.merge_delete_sources;
+            let mut merge_danmaku = self.player.merge_danmaku;
             let mut start = false;
             let mut close = false;
             egui::Window::new(translate("合并已下载分集"))
@@ -3364,6 +3419,10 @@ impl HgGuiApp {
                 .show(ctx, |ui| {
                     muted(ui, p, "将把本剧已下载完成的本地分集合并为一个 MP4。");
                     ui.checkbox(&mut delete_sources, translate("合并成功后删除源分集文件"));
+                    ui.checkbox(
+                        &mut merge_danmaku,
+                        translate("同时合并弹幕文件（.danmaku.json）"),
+                    );
                     if !self.player.merge_error.is_empty() {
                         ui.label(
                             egui::RichText::new(translate(&self.player.merge_error))
@@ -3386,13 +3445,14 @@ impl HgGuiApp {
                     });
                 });
             self.player.merge_delete_sources = delete_sources;
+            self.player.merge_danmaku = merge_danmaku;
             if start {
                 let result = self.backend.merge_action(
                     "start",
                     &json!({
                         "series_id": sid,
                         "series_title": title,
-                        "options": {"deleteSources": delete_sources}
+                        "options": player_merge_options(delete_sources, merge_danmaku)
                     }),
                 );
                 if result.get("success") == Some(&Value::Bool(true)) {
@@ -4884,5 +4944,172 @@ mod tests {
             Some("https://example.com/video.mp4")
         );
         assert!(app.player.status.is_ready());
+    }
+
+    #[test]
+    fn player_auto_next_shortcut_shows_toast_and_ignores_immersive() {
+        let mut app = demo_app();
+        let before = app.player.auto_next;
+        assert!(app.toggle_player_auto_next_shortcut(false));
+        assert_ne!(app.player.auto_next, before);
+        let expected = translate(if app.player.auto_next {
+            "已开启自动连播"
+        } else {
+            "已关闭自动连播"
+        });
+        assert_eq!(app.player.toast, expected);
+
+        let toggled = app.player.auto_next;
+        assert!(!app.toggle_player_auto_next_shortcut(true));
+        assert_eq!(
+            app.player.auto_next, toggled,
+            "immersive mode must ignore the autoNext shortcut"
+        );
+
+        // The real page shortcut toggles once and replaces the legacy toast.
+        app.open_player_detail(
+            json!({
+                "series_id": "local-test",
+                "series_title": "本地测试视频",
+                "description": "MockEngine",
+                "total": 1,
+                "episodes": [
+                    {"vid": "local-1", "vid_index": 1, "local_path": "/tmp/mock-video.mp4", "downloaded": true}
+                ]
+            }),
+            1,
+            false,
+            true,
+        );
+        let ctx = egui::Context::default();
+        render(&mut app, &ctx);
+        let before_key = app.player.auto_next;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events: vec![egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.render_ui(ctx));
+        assert_eq!(app.player.auto_next, !before_key);
+        let expected = translate(if app.player.auto_next {
+            "已开启自动连播"
+        } else {
+            "已关闭自动连播"
+        });
+        assert_eq!(app.player.toast, expected);
+    }
+
+    #[test]
+    fn player_merge_modal_supports_merge_danmaku_option() {
+        assert_eq!(
+            player_merge_options(true, true),
+            json!({"deleteSources": true, "mergeDanmaku": true})
+        );
+        assert_eq!(
+            player_merge_options(false, false),
+            json!({"deleteSources": false, "mergeDanmaku": false})
+        );
+        let mut app = demo_app();
+        let ctx = egui::Context::default();
+        app.open_player_detail(
+            json!({
+                "series_id": "local-test",
+                "series_title": "本地测试视频",
+                "description": "MockEngine",
+                "total": 1,
+                "episodes": [
+                    {"vid": "local-1", "vid_index": 1, "local_path": "/tmp/mock-video.mp4", "downloaded": true}
+                ]
+            }),
+            1,
+            false,
+            true,
+        );
+        app.player.merge_danmaku = true;
+        app.player.merge_dialog_open = true;
+        render(&mut app, &ctx);
+        assert!(app.error_boundary.is_none());
+        assert!(app.player.merge_dialog_open);
+        assert!(app.player.merge_danmaku);
+    }
+
+    #[test]
+    fn player_natural_end_dedupes_and_resets_on_seek_or_resume() {
+        let mut app = demo_app();
+        let ctx = egui::Context::default();
+        app.open_player_detail(
+            json!({
+                "series_id": "local-test",
+                "series_title": "本地测试视频",
+                "description": "MockEngine",
+                "total": 2,
+                "episodes": [
+                    {"vid": "local-1", "vid_index": 1, "local_path": "/tmp/mock-video.mp4", "downloaded": true},
+                    {"vid": "local-2", "vid_index": 2, "local_path": "/tmp/mock-video.mp4", "downloaded": true}
+                ]
+            }),
+            1,
+            false,
+            true,
+        );
+        app.player.auto_next = false;
+        app.player.duration = 30.0;
+        app.player.position = 30.0;
+        app.player.status = PlaybackStatus::Ready;
+        app.player.paused = false;
+        render(&mut app, &ctx);
+        let key = app.player.ended_identity();
+        assert_eq!(app.player.completion_handled_key, key);
+        assert_eq!(app.player.current_index, 1);
+        assert!(app.player.paused);
+
+        // Repeated natural-end ticks for the same episode stay deduplicated.
+        render(&mut app, &ctx);
+        assert_eq!(app.player.completion_handled_key, key);
+        assert_eq!(app.player.current_index, 1);
+
+        // Seeking back clears the guard so a genuine replay can finish again.
+        app.player.seek(5.0);
+        assert!(app.player.completion_handled_key.is_empty());
+        app.player.mark_current_completion_handled();
+        assert_eq!(app.player.completion_handled_key, key);
+        app.player.toggle_play();
+        assert!(app.player.completion_handled_key.is_empty());
+    }
+
+    #[test]
+    fn player_prepare_compares_normalized_media_urls() {
+        let mut app = demo_app();
+        let ctx = egui::Context::default();
+        app.player.series_id = "remote-test".into();
+        app.player.series_title = "Remote test".into();
+        app.player.episodes.push(crate::player::Episode {
+            vid: "v1".into(),
+            vid_index: 1,
+            ..Default::default()
+        });
+        app.player.current_index = 1;
+        app.player.status = PlaybackStatus::Ready;
+        app.player.paused = true;
+        app.player.duration = 60.0;
+        app.player.online_url = Some("https://example.com/video.mp4".into());
+        app.player_ui.last_series = app.player.series_id.clone();
+        app.player_ui.last_episode = 1;
+        app.player_ui.prepare_key = "https://example.com".into();
+        app.player_ui.prepared_local_path = Some("https://example.com/video.mp4".into());
+        app.page = Page::Player;
+        render(&mut app, &ctx);
+        assert!(app.error_boundary.is_none());
+        assert!(same_cached_media_url(
+            "https://example.com",
+            "https://example.com/"
+        ));
+        assert!(!same_cached_media_url("", "https://example.com"));
     }
 }

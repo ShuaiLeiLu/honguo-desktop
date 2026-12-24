@@ -2502,6 +2502,61 @@ const SUPPLEMENTAL_I18N: &[(&str, &str, &str)] = &[
     (r#"默认顺序：{}"#, r#"預設順序：{}"#, r#"Default order: {}"#),
     (r#"🔒 已锁定"#, r#"🔒 已鎖定"#, r#"🔒 Locked"#),
     (r#"🔓 手势锁定"#, r#"🔓 手勢鎖定"#, r#"🔓 Lock gestures"#),
+    (
+        r#"同时合并弹幕文件（.danmaku.json）"#,
+        r#"同時合併彈幕檔案（.danmaku.json）"#,
+        r#"Also merge danmaku files (.danmaku.json)"#,
+    ),
+    (
+        r#"（当前分集暂无已下载弹幕）"#,
+        r#"（目前分集暫無已下載彈幕）"#,
+        r#"(No downloaded danmaku for the current episodes)"#,
+    ),
+    (
+        r#"所选分集暂无可合并的本地弹幕"#,
+        r#"所選分集暫無可合併的本機彈幕"#,
+        r#"The selected episodes have no local danmaku available to merge"#,
+    ),
+    (
+        r#"已开启自动连播"#,
+        r#"已開啟自動連播"#,
+        r#"Auto-play enabled"#,
+    ),
+    (
+        r#"已关闭自动连播"#,
+        r#"已關閉自動連播"#,
+        r#"Auto-play disabled"#,
+    ),
+    (
+        r#"同时删除云端记录"#,
+        r#"同時刪除雲端紀錄"#,
+        r#"Also delete cloud record"#,
+    ),
+    (
+        r#"仅移除本机记录"#,
+        r#"僅移除本機紀錄"#,
+        r#"Remove local record only"#,
+    ),
+    (
+        r#"云端观看记录确认"#,
+        r#"雲端觀看紀錄確認"#,
+        r#"Cloud watch history confirmation"#,
+    ),
+    (
+        r#"ReelShort 为英文海外站，中文关键词可能搜不到内容，建议改用英文剧名或关键词搜索"#,
+        r#"ReelShort 為英文海外站，中文關鍵字可能搜不到內容，建議改用英文劇名或關鍵字搜尋"#,
+        r#"ReelShort is an English-language overseas site, so Chinese keywords may return no results. Try searching with an English title or keyword."#,
+    ),
+    (
+        r#"ReelShort 加载超时，请检查网络分流或代理后重试"#,
+        r#"ReelShort 載入逾時，請檢查網路分流或代理後重試"#,
+        r#"ReelShort timed out. Check your network routing or proxy and try again."#,
+    ),
+    (
+        r#"ReelShort 连接失败，请检查网络分流或代理设置后重试"#,
+        r#"ReelShort 連線失敗，請檢查網路分流或代理設定後重試"#,
+        r#"ReelShort connection failed. Check your network routing or proxy settings and try again."#,
+    ),
 ];
 
 fn zh_re() -> &'static Regex {
@@ -3431,11 +3486,9 @@ fn translate_dynamic_core(
     if let Some(pattern) = translate_number_pattern(language, text) {
         return pattern;
     }
-    if let Some(prefix) = translate_with_colon_prefix(language, translator, text, depth) {
-        return prefix;
-    }
-    // Prefer a complete numeric template match before per-segment translation
-    // so structured messages such as "第 1 大集 · 1–10 集" are not split apart.
+    // Prefer a complete numeric template match before colon-prefix splitting
+    // and per-segment translation so structured messages such as
+    // "第 1 大集 · 1–10 集" or "提醒：当前仅已下载 3 集" stay intact.
     let numeric = translator
         .match_pattern(&normalize_key(text))
         .filter(|(translated, _)| translated != text);
@@ -3458,6 +3511,9 @@ fn translate_dynamic_core(
             return segments;
         }
         return via_translator;
+    }
+    if let Some(prefix) = translate_with_colon_prefix(language, translator, text, depth) {
+        return prefix;
     }
     if let Some(segments) = translate_segmented(language, translator, text, depth) {
         return segments;
@@ -3491,7 +3547,7 @@ mod tests {
     fn translator_matches_english_table_and_templates() {
         let translator = Translator::english();
         let en: HashMap<String, String> = load_json_map(EN_JSON);
-        assert_eq!(en.len(), 2551);
+        assert_eq!(en.len(), 2557);
         assert_eq!(translator.translate("发现短剧", None), en["发现短剧"]);
         assert_eq!(
             translator.translate("  发现短剧  ", None),
@@ -3519,7 +3575,7 @@ mod tests {
     fn zh_tw_translator_loads_complete_table() {
         let translator = Translator::zh_tw();
         let tw: HashMap<String, String> = load_json_map(ZH_TW_JSON);
-        assert_eq!(tw.len(), 2551);
+        assert_eq!(tw.len(), 2557);
         assert_eq!(translator.translate("发现短剧", None), tw["发现短剧"]);
         assert_eq!(
             translator.translate("继续观看 {0} 第{1}集", Some(&[json!("測試劇"), json!(3)])),
@@ -3835,8 +3891,8 @@ mod tests {
         }
         let en: HashMap<String, String> = load_json_map(EN_JSON);
         let tw: HashMap<String, String> = load_json_map(ZH_TW_JSON);
-        assert_eq!(en.len(), 2551);
-        assert_eq!(tw.len(), 2551);
+        assert_eq!(en.len(), 2557);
+        assert_eq!(tw.len(), 2557);
         for key in en.keys() {
             assert!(tw.contains_key(key), "zh-TW missing key: {key}");
         }
@@ -3845,8 +3901,8 @@ mod tests {
         }
         let templates: HashMap<String, String> = load_json_map(TEMPLATES_JSON);
         let templates_tw: HashMap<String, String> = load_json_map(TEMPLATES_ZH_TW_JSON);
-        assert_eq!(templates.len(), 292);
-        assert_eq!(templates_tw.len(), 292);
+        assert_eq!(templates.len(), 297);
+        assert_eq!(templates_tw.len(), 297);
         for key in templates.keys() {
             assert!(
                 templates_tw.contains_key(key),
@@ -4026,6 +4082,131 @@ mod tests {
         assert_eq!(translate_current("播放失败：官网"), "播放失敗：官網");
         set_current_language("zh-CN");
         assert_eq!(translate_current("公告"), "公告");
+    }
+
+    #[test]
+    fn v10_2_5_to_v10_2_7_strings_translate_in_english_and_traditional() {
+        let entries = [
+            (
+                "当前已开启“纯刷剧模式”，热播推荐、沉浸刷剧与红果账号入口已隐藏；关闭上方“纯刷剧模式”即可恢复显示。",
+                "Pure Watch Mode is currently on, hiding Trending, Immersive Feed, and Hongguo Account. Turn off Pure Watch Mode above to restore them.",
+                "目前已開啟「純刷劇模式」，熱播推薦、沉浸刷劇與紅果帳號入口已隱藏；關閉上方「純刷劇模式」即可恢復顯示。",
+            ),
+            (
+                "《{0}》在红果账号云端也有观看记录，是否同时删除云端记录？（点“取消”仅移除本机记录）",
+                "“{0}” also exists in your Hongguo cloud watch history. Delete the cloud record as well? (Click Cancel to remove only the local record.)",
+                "《{0}》在紅果帳號雲端也有觀看紀錄，是否同時刪除雲端紀錄？（點「取消」僅移除本機紀錄）",
+            ),
+            (
+                "已移除《{0}》的本机与红果云端观看记录，视频文件不受影响。",
+                "Removed both local and Hongguo cloud watch history for “{0}”. Video files are unaffected.",
+                "已移除《{0}》的本機與紅果雲端觀看紀錄，影片檔案不受影響。",
+            ),
+            (
+                "已移除《{0}》的本机观看记录；云端记录未确认删除：{1}",
+                "Removed local watch history for “{0}”; cloud deletion could not be confirmed: {1}",
+                "已移除《{0}》的本機觀看紀錄；雲端紀錄未確認刪除：{1}",
+            ),
+            (
+                "已移除《{0}》的本机观看记录；云端记录删除失败：{1}",
+                "Removed local watch history for “{0}”; cloud deletion failed: {1}",
+                "已移除《{0}》的本機觀看紀錄；雲端紀錄刪除失敗：{1}",
+            ),
+            (
+                "请稍后在红果账号页重试",
+                "Please try again later on the Hongguo Account page",
+                "請稍後在紅果帳號頁重試",
+            ),
+        ];
+        for (key, en, tw) in entries {
+            assert_eq!(translate_dynamic("en", key), en, "en: {key}");
+            assert_eq!(translate_dynamic("zh-TW", key), tw, "zh-TW: {key}");
+        }
+        let supplemental = [
+            (
+                "同时合并弹幕文件（.danmaku.json）",
+                "Also merge danmaku files (.danmaku.json)",
+                "同時合併彈幕檔案（.danmaku.json）",
+            ),
+            (
+                "（当前分集暂无已下载弹幕）",
+                "(No downloaded danmaku for the current episodes)",
+                "（目前分集暫無已下載彈幕）",
+            ),
+            (
+                "所选分集暂无可合并的本地弹幕",
+                "The selected episodes have no local danmaku available to merge",
+                "所選分集暫無可合併的本機彈幕",
+            ),
+            (
+                "已开启自动连播",
+                "Auto-play enabled",
+                "已開啟自動連播",
+            ),
+            (
+                "已关闭自动连播",
+                "Auto-play disabled",
+                "已關閉自動連播",
+            ),
+            (
+                "同时删除云端记录",
+                "Also delete cloud record",
+                "同時刪除雲端紀錄",
+            ),
+            (
+                "仅移除本机记录",
+                "Remove local record only",
+                "僅移除本機紀錄",
+            ),
+            (
+                "云端观看记录确认",
+                "Cloud watch history confirmation",
+                "雲端觀看紀錄確認",
+            ),
+            (
+                "ReelShort 为英文海外站，中文关键词可能搜不到内容，建议改用英文剧名或关键词搜索",
+                "ReelShort is an English-language overseas site, so Chinese keywords may return no results. Try searching with an English title or keyword.",
+                "ReelShort 為英文海外站，中文關鍵字可能搜不到內容，建議改用英文劇名或關鍵字搜尋",
+            ),
+            (
+                "ReelShort 加载超时，请检查网络分流或代理后重试",
+                "ReelShort timed out. Check your network routing or proxy and try again.",
+                "ReelShort 載入逾時，請檢查網路分流或代理後重試",
+            ),
+            (
+                "ReelShort 连接失败，请检查网络分流或代理设置后重试",
+                "ReelShort connection failed. Check your network routing or proxy settings and try again.",
+                "ReelShort 連線失敗，請檢查網路分流或代理設定後重試",
+            ),
+        ];
+        for (key, en, tw) in supplemental {
+            assert_eq!(translate_dynamic("en", key), en, "en: {key}");
+            assert_eq!(translate_dynamic("zh-TW", key), tw, "zh-TW: {key}");
+        }
+        assert_eq!(
+            translate_dynamic("en", "· 已合并弹幕 3 条"),
+            " · Danmaku merged: 3"
+        );
+        assert_eq!(
+            translate_dynamic("zh-TW", "· 已合并弹幕 3 条"),
+            " · 已合併彈幕 3 則"
+        );
+        assert_eq!(
+            translate_dynamic("en", "弹幕合并失败：boom"),
+            "Danmaku merge failed: boom"
+        );
+        assert_eq!(
+            translate_dynamic("en", "（2/5 集含弹幕，无弹幕集数按时长自动隔开）"),
+            "(2/5 episodes have danmaku; episodes without danmaku are spaced by duration)"
+        );
+        assert_eq!(
+            translate_dynamic("en", "提醒：当前仅已下载 3 集"),
+            "Notice: only 3 episodes downloaded so far"
+        );
+        assert_eq!(
+            translate_dynamic("en", "已检查：共 5 集，当前分集连续完整。"),
+            "Checked: 5 episodes; the current selection is continuous."
+        );
     }
 
     #[test]

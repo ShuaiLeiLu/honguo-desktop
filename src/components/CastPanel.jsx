@@ -43,7 +43,7 @@ export default function CastPanel({ seriesId, episode, title, videoRef }) {
   const control=action=>run(async()=>{const result=await window.electronAPI.controlCasting(action);syncStatus(result);check(result);});
   return <div className="cast-panel">
     <button className="btn btn-outline btn-sm" disabled={!episode || episode.locked} onClick={()=>{setOpen(!open);if(!open)scan();}}>{t("投屏")}{t(target ? ` · ${target}` : '')}</button>
-    {open && <section aria-label={t("电视投屏")} style={{padding:12,border:'1px solid var(--border)',borderRadius:8}}>
+    {open && <section aria-label={t("电视投屏")} style={{padding:12,border:'1px solid var(--border)',borderRadius:'var(--radius)'}}>
       <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,marginBottom:8}}>
         <strong>{t("电视投屏")}</strong>
         <button className="btn btn-outline btn-sm" onClick={()=>setOpen(false)}>{t("关闭")}</button>

@@ -10,7 +10,7 @@ on:
       arm64_runner:
         description: macOS arm64 runner label (e.g. macos-15, macos-14, macos-26)
         type: string
-        default: 'macos-14'
+        default: 'macos-15'
 permissions:
   contents: read
 jobs:
@@ -20,7 +20,7 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            runner: ${{ inputs.arm64_runner || 'macos-14' }}
+            runner: ${{ inputs.arm64_runner || 'macos-15' }}
           - arch: x64
             runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
@@ -76,6 +76,13 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           bash rust/scripts/package-macos.sh
+          app_dir="rust/dist/rust-macos-${ARCH}/红果短剧.app"
+          test -d "$app_dir"
+          pkg_version=$(python3 -c 'import pathlib,re; text=pathlib.Path("rust/Cargo.toml").read_text(encoding="utf-8"); m=re.search(r"^\s*version\s*=\s*\"([^\"]+)\"",text,re.M); print(m.group(1) if m else "10.2.7")')
+          bundle_short_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app_dir/Contents/Info.plist")
+          bundle_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app_dir/Contents/Info.plist")
+          test "$bundle_short_version" = "$pkg_version"
+          test "$bundle_version" = "$pkg_version"
           stage="rust/dist/stage-macos-${ARCH}"
           rm -rf "$stage"
           mkdir -p "$stage"
@@ -119,7 +126,7 @@ jobs:
 
           cargo_text = pathlib.Path("rust/Cargo.toml").read_text(encoding="utf-8")
           m = re.search(r'^\s*version\s*=\s*"([^"]+)"', cargo_text, re.M)
-          version = m.group(1) if m else "10.2.4"
+          version = m.group(1) if m else "10.2.7"
           pub = re.sub(r"\.0$", "", version)
           stage = pathlib.Path("macos-stage")
           files = []

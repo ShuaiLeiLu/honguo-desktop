@@ -1,4 +1,4 @@
-import { t, useLanguage } from '../i18n';
+import { getLanguage, t, useLanguage } from '../i18n';
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronDown, RefreshCw, Shield } from './icons';
 import './SourcePackSettings.css';
@@ -242,8 +242,8 @@ export default function SourcePackSettings() {
     <div className="source-pack-status" role="status">
       <div><span>{t("当前策略")}</span><strong>{t(sourceLabel)}</strong></div>
       <div><span>{t("策略版本")}</span><strong>{status?.revision || 0}</strong></div>
-      <div><span>{t("发布时间")}</span><strong>{status?.issuedAt ? new Date(status.issuedAt).toLocaleString() : t('内置默认')}</strong></div>
-      <div><span>{t("最近检查")}</span><strong>{status?.lastCheckAt ? new Date(status.lastCheckAt).toLocaleString() : t('尚未检查')}</strong></div>
+      <div><span>{t("发布时间")}</span><strong>{status?.issuedAt ? new Date(status.issuedAt).toLocaleString(getLanguage(), { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : t('内置默认')}</strong></div>
+      <div><span>{t("最近检查")}</span><strong>{status?.lastCheckAt ? new Date(status.lastCheckAt).toLocaleString(getLanguage(), { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : t('尚未检查')}</strong></div>
     </div>
     <div className="source-pack-actions">
       <button type="button" className="btn btn-outline" disabled={!status || !!busy || status.enabled === false}

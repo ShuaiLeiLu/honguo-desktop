@@ -83,3 +83,15 @@ test('formatSearchRating and formatSearchHeat format rating, heat and fallback s
   assert.equal(formatSearchHeat({ favorite_count: 120000000 }), '1.2亿收藏');
   assert.equal(formatSearchHeat({}), '');
 });
+
+test('formatSearchRating and formatSearchHeat localize English output without Chinese characters', () => {
+  assert.equal(formatSearchRating(9.4, 'en'), '9.4/10');
+  assert.equal(formatSearchRating('8.5分', 'en'), '8.5/10');
+  assert.equal(formatSearchRating(0, 'en'), '');
+  assert.equal(formatSearchHeat({ like_count: 12500 }, 'en'), '12.5K likes');
+  assert.equal(formatSearchHeat({ like_count: 1500000 }, 'en'), '1.5M likes');
+  assert.equal(formatSearchHeat({ like_count: 4069 }, 'en'), '4,069 likes');
+  assert.equal(formatSearchHeat({ favorite_count: 1200000 }, 'en'), '1.2M favorites');
+  assert.equal(formatSearchHeat({ heat: '1280万热度' }, 'en'), '12.8M heat');
+  assert.equal(formatSearchHeat({ like_count: 125000 }, 'zh-TW'), '12.5万赞');
+});

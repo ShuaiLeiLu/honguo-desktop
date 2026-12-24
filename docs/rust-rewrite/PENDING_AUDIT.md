@@ -1,28 +1,28 @@
 # Rust 重构最终核对记录
 
-2026-12-23 · 原版 10.2.4（ff1b3aa）· Rust workspace 全量对齐与代码审核快照
+2026-12-23 · 原版 10.2.7（9c17bba）· Rust workspace 全量对齐与代码审核快照
 
 ## 结论
 
-- 原清单 [FEATURE_INVENTORY.md](FEATURE_INVENTORY.md) 共 118 行：118 行 `[x]`、0 行 `[~]`、0 行 `[ ]`，并已完整同步原版 `10.0.4`–`10.2.4` 全部增量功能与修复。
+- 原清单 [FEATURE_INVENTORY.md](FEATURE_INVENTORY.md) 共 118 行：118 行 `[x]`、0 行 `[~]`、0 行 `[ ]`，并已完整同步原版 `10.0.4`–`10.2.7` 全部增量功能与修复。
 - 生产运行路径为纯 Rust：`hg-gui`（eframe/egui 原生桌面）、`hg-server`（std TCP HTTP）、`hg-desktop`/`hg-net` 桌面与网络服务库；无 Node/Electron 运行时依赖。原 JS 仅作为一次性比对 oracle 与基准对照。
-- 全 workspace 最终验证：`cargo test --workspace --offline` **712 passed / 0 failed / 1 ignored**（相对 10.1.0 同步版本再净增 56 项针对 `10.2.0–10.2.4` 的单测与无头 UI 回归测试；ignored 为需联网的 `live_signed_search_smoke`）。
+- 全 workspace 最终验证：`cargo test --workspace --offline` **755 passed / 0 failed / 1 ignored**（相对 10.2.4 同步版本再净增 43 项针对 `10.2.5–10.2.7` 的单测与无头 UI 回归测试；ignored 为需联网的 `live_signed_search_smoke`）。
 - `cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --offline` 退出码 0（无 deny 错误）；`bash rust/scripts/check-hygiene.sh` 通过（无冲突标记、禁用宏、JSON 重复键）。
-- `hg-gui` 全量 77 项测试通过，直接未翻译硬编码中文 UI 扫描 `UNTRANSLATED_TOTAL=0`，上游 4 份三语词条库 0 缺漏；本轮未提交或推送任何更改。
+- `hg-gui` 全量 96 项测试通过，直接未翻译硬编码中文 UI 扫描 `UNTRANSLATED_TOTAL=0`，上游 4 份三语词条库 0 缺漏；本轮未提交或推送任何更改。
 
 ## 最终测试分项
 
 | Crate | 测试数 | 主要覆盖 |
 |---|---:|---|
-| hg-core | 147 | 原子写入/脱敏/Store/A4 系统凭据加密/SQLite/便携与 Electron 旧数据自动无损迁移(含 SQLite WAL/SHM 严格同源)/文件身份/布局（`340×480` 竖屏与 `640×440` 横屏最小尺寸）/桌面/代理/来源/清晰度/`max_concurrent_transcode`（1–8）/`download_encoder`（8 选项归一化）/官网下载页 `DOWNLOAD_PAGE_URL`/偏好/三语词库（基础 2,551 + 模板 292 + 补充词条，支持 `{key}` 具名占位符）与 `OnceLock` 缓存动态翻译/观看记录/历史/剧库/进度/诊断/更新/公告/来源包/IPC 安全 |
-| hg-sources | 125 + 1 ignored | 封面/公网守卫（Fake-IP 混合公网与初始 HTTP 回退、拦截 HTTPS→HTTP 降级）/策略/内置源/自定义源/官网签名搜索（App 搜索兜底不误报 `partial` 与网络空结果干净返回）/openhongguo/SDK/App/App 竞速/26 款机型设备档案与动态 `deviceProto`/UA/`reset_playback_state`/`clear_response_cache`/真实 `buildMedusa`/web 兜底/西饭/河马/ReelShort/DramaBox/搜索聚合/联想分享/详情评论/弹幕/文本导出（进度回调与线程安全暂停/继续/取消控制）/发现/签名 |
-| hg-media | 127 | 选流/签名/26 款设备档案与轮换/流缓存/在线播放会话/本地协议/多平台硬件编码器探测与参数（`videotoolbox`/`nvenc`/`amf`/`qsv`/`mf`/`vaapi` + VAAPI 输入参数）/可配置 1–8 并发与 `bytevc2` 独占键优先级转码信号量/`episode_groups` 多集合一分组/`group_movie` 同配置无缝拼接与 timescale 重缩放/软解/播放器状态/投屏/弹幕模型/画质增强/ffmpeg/SourceService 编排 |
-| hg-download | 57 | 队列与后处理背压限流（`max_post_processing_tasks = max(2, max_concurrent_transcode + 1)`）/并行分块与真实 HTTP 206 `Content-Range` 分块校验/解密与校验 2 并发信号量+线程收敛/GPU 编码参数与 ByteVC2→HEVC 前置检查/清理/合并 GPU 编码参数与失败缓存失效回退/NAS/附加数据/临时目录安全 |
-| hg-account | 39 | 安全会话/SMS 登录/网页登录/真实 `buildMedusa` 账号与创作者目录签名/昵称优先 `screen_name` 及占位昵称通过 `/reading/user/profile/get/v` 自动补全/云端进度上传与批量同步补写 `read_history/update/v1/`（`history_upsert_payload` 19 位保精）/云端观看记录已删防复活与单条/批量删除严格回读核验/收藏夹写后回读/互动/创作者/离线待同步 |
-| hg-desktop | 103 | 三平台原生全局热键/三平台原生系统托盘/独立隔离浏览器 CDP 自动捕获 Cookie 网页登录/单实例锁/隐身小窗（最小 `260×320`）/窗口控制（最小 `340×480`/`640×440`）/诊断/公告/来源包/更新器（`open_download_page` 官网镜像 `jaoktom.cv`、302 与跟随重定向 URL 校验、Windows 便携版重试与错误分类）/Shell（`validate_export_folder` 导出目录安全校验）/WindowGuard |
+| hg-core | 150 | 原子写入/脱敏/Store/A4 系统凭据加密/SQLite/便携与 Electron 旧数据自动无损迁移(含 SQLite WAL/SHM 严格同源)/文件身份/布局（`340×480` 竖屏与 `640×440` 横屏最小尺寸）/桌面/代理/来源/清晰度/`max_concurrent_transcode`（1–8）/`download_encoder`（8 选项归一化）/离线附加数据（32 MiB 上限、`format_episode_ranges`、`summarize_merge_coverage`、`merge_danmaku_sidecars`）/官网下载页 `DOWNLOAD_PAGE_URL`/偏好/三语词库（基础 2,557 + 模板 297 + 补充词条，支持 `{key}` 具名占位符）与 `OnceLock` 缓存动态翻译/观看记录/历史/剧库/进度/诊断/更新/公告/来源包/IPC 安全 |
+| hg-sources | 131 + 1 ignored | 封面/公网守卫（Fake-IP 混合公网与初始 HTTP 回退、拦截 HTTPS→HTTP 降级）/策略/内置源（ReelShort 代理兼容与中文空结果提示）/自定义源/官网签名搜索（`no_retry`、60 秒网络失败冷却、`app_pre_results` 与干净 `app-new` 回退）/openhongguo/SDK/App/App 竞速/26 款机型设备档案与 5 节点注册容灾/真实 `buildMedusa`/web 兜底/西饭/河马/ReelShort/DramaBox/搜索聚合/联想分享/详情评论/弹幕/文本导出（进度回调与线程安全暂停/继续/取消控制）/发现/签名 |
+| hg-media | 130 | 选流/签名/26 款设备档案与 5 节点匿名设备注册容灾（粘性游标 + 8s/2.5s 超时预算）/流缓存/在线播放会话/本地协议/多平台硬件编码器探测与参数（`videotoolbox`/`nvenc`/`amf`/`qsv`/`mf`/`vaapi` + VAAPI 输入参数）/可配置 1–8 并发与 `bytevc2` 独占键优先级转码信号量/`episode_groups` 多集合一分组/`group_movie` 同配置无缝拼接与 timescale 重缩放/软解/播放器状态/投屏/弹幕模型/画质增强/ffmpeg/SourceService 编排 |
+| hg-download | 58 | 队列与后处理背压限流（`max_post_processing_tasks = max(2, max_concurrent_transcode + 1)`）/并行分块与真实 HTTP 206 `Content-Range` 分块校验/解密与校验 2 并发信号量+线程收敛/GPU 编码参数与 ByteVC2→HEVC 前置检查/清理/合并 GPU 编码参数、失败缓存失效回退与 `episodeDurations` 记录/NAS/附加数据/临时目录安全 |
+| hg-account | 44 | 安全会话/SMS 登录/网页登录/真实 `buildMedusa` 账号与创作者目录签名（兼容 `ugc_user.base_info` 与 `user_relation`）/昵称与头像自动从 `/reading/user/info/v1/` 及 `/reading/user/profile/get/v` 补全与持久化/云端进度与历史双写（`use_soft_delete: false`、`retryable: true`、进度与历史分离比对补写缺失历史）/云端观看记录已删防复活与单条/批量删除严格回读核验/收藏夹写后回读/互动/创作者/离线待同步 |
+| hg-desktop | 109 | 三平台原生全局热键/三平台原生系统托盘/独立隔离浏览器 CDP 自动捕获 Cookie 网页登录/单实例锁/隐身小窗（最小 `260×320`）/窗口控制（最小 `340×480`/`640×440`）/诊断/公告/来源包/更新器（`open_download_page` 官网镜像 `jaoktom.cv`、302 与跟随重定向 URL 校验、Windows 单文件与目录便携版 `portable.marker` ZIP 安全校验与保留 `data/` 的 PS1/CMD 双脚本自替换更新）/Shell（`validate_export_folder` 导出目录安全校验）/WindowGuard |
 | hg-net | 9 | ProxyManager 超时回退/认证缓存/环境/脱敏/本地真实代理 Basic 认证/重定向与守卫传输 |
 | hg-server | 28 | HTTP 路由/Range/UUID 文件/令牌与同源/CSP、下载/合并 API、存储与搜索、Web 静态页、优雅停止 |
-| hg-gui | 77 | `10.2.4` 版本对齐（构建号 `10.2.5`）/外壳与主窗/小窗最小尺寸/播放页与沉浸页双入口小窗模式/多集合一分组与连续音画拼接/播放页与搜索页独立及同步弹幕导出（进度条/暂停/继续/取消/打开目录）/下载管理「显卡加速」与编码器选择/设置页显卡编码器探测与 `fast_conversion` 即时开关/全部 12 页面与 15 设置子页/独立 OS 画中画悬浮小窗/非阻塞渐进媒体缓存/流式 PCM 音频/后台画质增强/全页面三语零漏译 |
+| hg-gui | 96 | `10.2.7` 版本对齐（含 macOS `CFBundleVersion == version` 与 Windows 目录便携版 `portable.marker` 打包）/合并弹窗缺集检查与弹幕同步合并/观看记录本地移除可选同步删云端/账号头像资料同步/纯刷剧侧栏提示与取源探测错误内联展示/沉浸刷剧锁定本剧自动连播与 `same_media_url`/外壳与主窗小窗最小尺寸/多集合一与连续音画/独立及同步弹幕导出/下载管理显卡加速与设置页编码器探测/独立 OS 画中画/全页面三语零漏译 |
 
 ## 本轮深度补齐与代码审核修复清单
 

@@ -594,6 +594,48 @@ pub struct GroupMovieEntry {
     pub ready: bool,
 }
 
+pub(crate) fn apply_merged_danmaku(
+    task: &mut Value,
+    entries: &[hg_core::offline_extras::MergeEpisodeEntry],
+) {
+    let output = jstr(task, "output");
+    let sid = jstr(task, "seriesId");
+    let series_title = jstr(task, "seriesTitle");
+    let durations: Vec<f64> = task
+        .get("episodeDurations")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_f64).collect())
+        .unwrap_or_default();
+    match hg_core::offline_extras::merge_danmaku_sidecars(
+        entries,
+        &durations,
+        &output,
+        &sid,
+        &series_title,
+    ) {
+        Ok(result) => {
+            task["danmakuMergedCount"] = json!(result.item_count);
+            task["danmakuMatchedEpisodes"] = json!(result.matched_episodes);
+            task["danmakuOutput"] = json!(if result.written {
+                result.path
+            } else {
+                String::new()
+            });
+            task["danmakuWarning"] = json!(if result.written {
+                ""
+            } else {
+                "所选分集暂无可合并的本地弹幕"
+            });
+        }
+        Err(err) => {
+            task["danmakuMergedCount"] = json!(0);
+            task["danmakuMatchedEpisodes"] = json!(0);
+            task["danmakuOutput"] = json!("");
+            task["danmakuWarning"] = json!(format!("弹幕合并失败：{err}"));
+        }
+    }
+}
+
 pub struct RuntimeState {
     pub settings: Value,
     pub queue: DownloadQueue,
@@ -3460,6 +3502,97 @@ impl LiveRuntime {
 
     pub fn merge_action(self: &Arc<Self>, op: &str, args: &Value) -> Value {
         match op {
+            "inspect" => {
+                let raw_sid = {
+                    let snake = jstr(args, "series_id");
+                    if snake.is_empty() {
+                        jstr(args, "seriesId")
+                    } else {
+                        snake
+                    }
+                };
+                let sid = raw_sid.trim().to_string();
+                if sid.is_empty() {
+                    return json!({"success": false, "error": "请选择要合并的短剧"});
+                }
+                let (root, settings, merge_tasks, tasks, registry) = {
+                    let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    (
+                        jstr(&state.settings, "root"),
+                        state.settings.clone(),
+                        state.merge_tasks.clone(),
+                        state.queue.tasks.clone(),
+                        state.registry.clone(),
+                    )
+                };
+                let entry = registry.iter().find(|s| jstr(s, "series_id") == sid);
+                let series_title = {
+                    let from_registry = entry.map(|s| jstr(s, "series_title")).unwrap_or_default();
+                    if from_registry.is_empty() {
+                        tasks
+                            .iter()
+                            .find(|t| {
+                                t.get("hongguoInfo")
+                                    .and_then(|i| i.get("series_id"))
+                                    .map(crate::util::value_id)
+                                    == Some(sid.clone())
+                            })
+                            .map(|t| {
+                                jstr(t.get("hongguoInfo").unwrap_or(&Value::Null), "series_title")
+                            })
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "未命名短剧".into())
+                    } else {
+                        from_registry
+                    }
+                };
+                let expected_total = entry
+                    .map(|s| ji64(s, "total", 0).max(jarr(s, "episodes").len() as i64))
+                    .unwrap_or(0);
+                let pending_statuses =
+                    ["downloading", "queued", "pending", "transcoding", "paused"];
+                let pending_count = tasks
+                    .iter()
+                    .filter(|t| {
+                        t.get("hongguoInfo")
+                            .and_then(|i| i.get("series_id"))
+                            .map(crate::util::value_id)
+                            == Some(sid.clone())
+                            && pending_statuses.contains(&jstr(t, "status").as_str())
+                    })
+                    .count();
+                let (_dir, ordered) = cleanup::collect_series_episode_files(
+                    &sid,
+                    &series_title,
+                    &tasks,
+                    &merge_tasks,
+                    &root,
+                    &settings,
+                );
+                let entries: Vec<hg_core::offline_extras::MergeEpisodeEntry> = ordered
+                    .iter()
+                    .map(|ep| hg_core::offline_extras::MergeEpisodeEntry {
+                        vid_index: ep.vid_index,
+                        path: ep.path.clone(),
+                    })
+                    .collect();
+                let coverage = hg_core::offline_extras::summarize_merge_coverage(
+                    &entries,
+                    expected_total,
+                    pending_count,
+                );
+                json!({
+                    "success": true,
+                    "seriesId": sid,
+                    "seriesTitle": series_title,
+                    "downloadedCount": coverage.downloaded_count,
+                    "expectedTotal": coverage.expected_total,
+                    "missingEpisodes": coverage.missing_episodes,
+                    "missingSummary": coverage.missing_summary,
+                    "pendingCount": coverage.pending_count,
+                    "danmakuCount": coverage.danmaku_count,
+                })
+            }
             "start" => {
                 let sid = jstr(args, "series_id");
                 let title_arg = jstr(args, "series_title");
@@ -3467,6 +3600,7 @@ impl LiveRuntime {
                 let delete_sources = jbool(&options, "deleteSources", false);
                 let compatible = jbool(&options, "compatible", false);
                 let require_1080 = jbool(&options, "require1080", false);
+                let merge_danmaku = jbool(&options, "mergeDanmaku", false);
                 let output_name = jstr(args, "outputName");
                 let (root, settings, merge_tasks, tasks, registry) = {
                     let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -3739,6 +3873,20 @@ impl LiveRuntime {
                                         task["progress"] = json!(100);
                                         task["done"] =
                                             task.get("total").cloned().unwrap_or(json!(0));
+                                        if merge_danmaku {
+                                            let entries: Vec<
+                                                hg_core::offline_extras::MergeEpisodeEntry,
+                                            > = ordered_thread
+                                                .iter()
+                                                .map(|ep| {
+                                                    hg_core::offline_extras::MergeEpisodeEntry {
+                                                        vid_index: ep.vid_index,
+                                                        path: ep.path.clone(),
+                                                    }
+                                                })
+                                                .collect();
+                                            apply_merged_danmaku(&mut task, &entries);
+                                        }
                                         {
                                             let snapshot = {
                                                 let mut state = rt

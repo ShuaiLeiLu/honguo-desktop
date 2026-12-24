@@ -1,4 +1,4 @@
-import { t, useLanguage } from '../i18n';
+import { t, useLanguage, getLanguage } from '../i18n';
 import React, { useState, useRef, useEffect } from 'react';
 import './HongguoDownload.css';
 import { Search, Film, RefreshCw, ExternalLink } from './icons';
@@ -252,25 +252,32 @@ function SearchPanel({ onSelectSeries, onViewSeries, onSwitchToInput, active = t
       // Do not offer pagination until every source has settled; otherwise the button can shift under the user.
       if (sources.every((_, index) => settled[index])) setMore(nextMore);
     };
+    const formatSourceError = (sourceName, rawMessage, fallbackTemplate) => {
+      const msg = typeof rawMessage === 'string' ? rawMessage.trim() : '';
+      if (!msg) return t(fallbackTemplate, [sourceName]);
+      const colon = getLanguage() === 'en' ? ': ' : '：';
+      return `${sourceName}${colon}${t(msg)}`;
+    };
     const applyResponses = (timedOut) => {
       const merged = [], failures = [], warnings = [], nextMore = {};
       sources.forEach((searchSource, index) => {
+        const sourceName = t(mediaSourceLabel(searchSource, mediaSources));
         const entry = settled[index];
         if (!entry) {
-          if (timedOut) failures.push(`${mediaSourceLabel(searchSource, mediaSources)}：搜索超时，未返回结果`);
+          if (timedOut) failures.push(t('{0}：搜索超时，未返回结果', [sourceName]));
           return;
         }
         if (entry.status === 'fulfilled') {
           merged.push(...(entry.value.results || []).map(item => ({ ...item, source: searchSource })));
-          if (entry.value.partial) warnings.push(`${mediaSourceLabel(searchSource, mediaSources)}：${entry.value.error || '补充搜索未完成，可稍后重试。'}`);
-          if (entry.value.meta?.relaxed) warnings.push(`${mediaSourceLabel(searchSource, mediaSources)}：没有完整剧名匹配，已用「${entry.value.meta.relaxedQuery}」补搜。`);
-          if (entry.value.meta?.newRelease && entry.value.via !== 'app-new') warnings.push(`${mediaSourceLabel(searchSource, mediaSources)}：官网暂未返回同名结果，已从 App 上新补搜到 ${entry.value.meta.newRelease} 部。`);
+          if (entry.value.partial) warnings.push(formatSourceError(sourceName, entry.value.error, '{0}：补充搜索未完成，可稍后重试。'));
+          if (entry.value.meta?.relaxed) warnings.push(t('{0}：没有完整剧名匹配，已用「{1}」补搜。', [sourceName, entry.value.meta.relaxedQuery]));
+          if (entry.value.meta?.newRelease && entry.value.via !== 'app-new') warnings.push(t('{0}：官网暂未返回同名结果，已从 App 上新补搜到 {1} 部。', [sourceName, entry.value.meta.newRelease]));
           if (sources.length === 1) setPageTitle(entry.value.pageTitle || '');
           if (entry.value.channel && entry.value.channel !== 'dom' && entry.value.hasMore) {
             nextMore[searchSource] = { channel: entry.value.channel, cursor: entry.value.cursor || null, page: entry.value.page || 1, hasMore: true };
           }
         } else {
-          failures.push(`${mediaSourceLabel(searchSource, mediaSources)}：${entry.reason?.message || '搜索失败'}`);
+          failures.push(formatSourceError(sourceName, entry.reason?.message, '{0}：搜索失败'));
         }
       });
       rememberCatalogTitles(merged);
@@ -282,10 +289,16 @@ function SearchPanel({ onSelectSeries, onViewSeries, onSwitchToInput, active = t
           setHistoryError('搜索结果已显示，但本机搜索历史保存失败。');
         }
       }
+      const joiner = t('；');
       setResults(rankSearchResults(merged, kw));
       setMore(nextMore);
-      setSearchWarning(warnings.join('；'));
-      if (failures.length) setError(`${failures.join('；')}。${merged.length ? '已显示其他来源的结果。' : ''}请重试或切换来源。`);
+      setSearchWarning(warnings.join(joiner));
+      if (failures.length) {
+        const detail = failures.join(joiner);
+        setError(merged.length
+          ? t('{0}。{1}请重试或切换来源。', [detail, t('已显示其他来源的结果。')])
+          : t('{0}。请重试或切换来源。', [detail]));
+      }
     };
     const safety = setTimeout(() => {
       if (request !== requestVersion.current) return;
@@ -373,13 +386,19 @@ function SearchPanel({ onSelectSeries, onViewSeries, onSwitchToInput, active = t
       cancelMore();
       const nextMore = { ...more }, additions = [], errors = [];
       for (const [searchSource, state] of entries) {
+        const sourceName = t(mediaSourceLabel(searchSource, mediaSources));
         const response = request.responses.get(searchSource);
         if (response?.success) {
           additions.push(...(response.results || []).map(item => ({ ...item, source: searchSource })));
           if (response.hasMore) nextMore[searchSource] = { channel: response.channel || state.channel, cursor: response.cursor || null, page: response.page || state.page + 1, hasMore: true };
           else delete nextMore[searchSource];
         } else {
-          errors.push(`${mediaSourceLabel(searchSource, mediaSources)}：${response?.error || (timedOut && !response ? '加载更多超时，请重试' : '加载更多失败')}`);
+          const msg = typeof response?.error === 'string' ? response.error.trim() : '';
+          if (msg) {
+            errors.push(`${sourceName}${getLanguage() === 'en' ? ': ' : '：'}${t(msg)}`);
+          } else {
+            errors.push(t(timedOut && !response ? '{0}：加载更多超时，请重试' : '{0}：加载更多失败', [sourceName]));
+          }
         }
       }
       if (additions.length) {
@@ -390,7 +409,7 @@ function SearchPanel({ onSelectSeries, onViewSeries, onSwitchToInput, active = t
         });
       }
       setMore(nextMore);
-      setMoreError(errors.join('；'));
+      setMoreError(errors.join(t('；')));
       setMoreLoading(false);
     };
     // Preserve completed sources at the deadline; late IPC replies cannot alter the next request.
@@ -516,8 +535,9 @@ function SearchPanel({ onSelectSeries, onViewSeries, onSwitchToInput, active = t
             {results.map((item) => {
               const extra = metricsById[String(item.series_id)];
               const enriched = extra ? { ...extra, ...item } : item;
-              const ratingText = formatSearchRating(enriched.rating);
-              const heatText = formatSearchHeat(enriched);
+              const language = getLanguage();
+              const ratingText = formatSearchRating(enriched.rating, language);
+              const heatText = formatSearchHeat(enriched, language);
               return (
               <div className="search-card-item" key={`${item.source}:${item.series_id}`}>
               <button
@@ -549,7 +569,7 @@ function SearchPanel({ onSelectSeries, onViewSeries, onSwitchToInput, active = t
                       <>
                         <RefreshCw size={13} className="spin" />{t(" 正在拉取分集…")}</>
                     ) : (
-                      <><span className="badge">{mediaSourceLabel(item.source, mediaSources)}</span>{item.new_release && <span className="badge-new">{t(item.released_today ? '今日上新' : 'App 新剧')}</span>}{t(item.fuzzy ? '补搜结果 · 查看剧集' : item.relevance === 2 ? '剧情相关 · 查看剧集' : item.relevance > 2 ? '其他结果 · 查看剧集' : '查看剧集')}</>
+                      <><span className="badge">{t(mediaSourceLabel(item.source, mediaSources))}</span>{item.new_release && <span className="badge-new">{t(item.released_today ? '今日上新' : 'App 新剧')}</span>}{t(item.fuzzy ? '补搜结果 · 查看剧集' : item.relevance === 2 ? '剧情相关 · 查看剧集' : item.relevance > 2 ? '其他结果 · 查看剧集' : '查看剧集')}</>
                     )}
                   </div>
                 </div>

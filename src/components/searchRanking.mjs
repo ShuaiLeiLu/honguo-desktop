@@ -9,27 +9,51 @@ export function normalizeSearchText(value) {
     .replace(/[\s\p{P}\p{S}]+/gu, '');
 }
 
-export function formatSearchRating(value) {
+const EN_INTEGER_FORMAT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+const EN_COMPACT_FORMAT = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
+
+function formatEnglishCount(value) {
+  const rounded = Math.round(value);
+  return rounded < 10_000 ? EN_INTEGER_FORMAT.format(rounded) : EN_COMPACT_FORMAT.format(rounded);
+}
+
+export function formatSearchRating(value, language = 'zh-CN') {
   if (value == null || value === '') return '';
   const match = String(value).trim().match(/^(\d+(?:\.\d+)?)\s*分?$/);
   if (!match) return '';
   const num = Number(match[1]);
   if (!Number.isFinite(num) || num <= 0 || num > 10) return '';
-  return `${num.toFixed(1)}分`;
+  return language === 'en' ? `${num.toFixed(1)}/10` : `${num.toFixed(1)}分`;
 }
 
-export function formatSearchHeat(item) {
+export function formatSearchHeat(item, language = 'zh-CN') {
   if (!item || typeof item !== 'object') return '';
   const direct = typeof item.heat === 'string' ? item.heat.trim() : '';
-  if (direct) return direct;
+  if (direct) {
+    if (language !== 'en') return direct;
+    const match = direct.match(/^(\d+(?:\.\d+)?)\s*(万|亿)?\s*(热度|赞|收藏)?$/);
+    if (match) {
+      const amount = Number(match[1]) * (match[2] === '亿' ? 1e8 : match[2] === '万' ? 1e4 : 1);
+      if (Number.isFinite(amount) && amount > 0) {
+        const formatted = formatEnglishCount(amount);
+        if (match[3] === '赞') return `${formatted} ${Math.round(amount) === 1 ? 'like' : 'likes'}`;
+        if (match[3] === '收藏') return `${formatted} ${Math.round(amount) === 1 ? 'favorite' : 'favorites'}`;
+        if (match[3] === '热度') return `${formatted} heat`;
+        return formatted;
+      }
+    }
+    return direct;
+  }
   const likes = Number(item.like_count);
   if (Number.isFinite(likes) && likes > 0) {
+    if (language === 'en') return `${formatEnglishCount(likes)} ${Math.round(likes) === 1 ? 'like' : 'likes'}`;
     if (likes >= 1e8) return `${(likes / 1e8).toFixed(1).replace(/\.0$/, '')}亿赞`;
     if (likes >= 1e4) return `${(likes / 1e4).toFixed(1).replace(/\.0$/, '')}万赞`;
     return `${Math.round(likes)}赞`;
   }
   const favs = Number(item.favorite_count);
   if (Number.isFinite(favs) && favs > 0) {
+    if (language === 'en') return `${formatEnglishCount(favs)} ${Math.round(favs) === 1 ? 'favorite' : 'favorites'}`;
     if (favs >= 1e8) return `${(favs / 1e8).toFixed(1).replace(/\.0$/, '')}亿收藏`;
     if (favs >= 1e4) return `${(favs / 1e4).toFixed(1).replace(/\.0$/, '')}万收藏`;
     return `${Math.round(favs)}收藏`;

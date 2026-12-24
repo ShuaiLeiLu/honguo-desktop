@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 RUST_DIR="$ROOT/rust"
-VERSION="${VERSION:-$(python3 -c 'import re,sys; text=open(sys.argv[1],encoding="utf-8").read(); m=re.search(r"^\s*version\s*=\s*\"([^\"]+)\"",text,re.M); v=m.group(1) if m else "10.2.4"; print(re.sub(r"\.0$","",v))' "$RUST_DIR/Cargo.toml" 2>/dev/null || echo 10.2.4)}"
+VERSION="${VERSION:-$(python3 -c 'import re,sys; text=open(sys.argv[1],encoding="utf-8").read(); m=re.search(r"^\s*version\s*=\s*\"([^\"]+)\"",text,re.M); v=m.group(1) if m else "10.2.7"; print(re.sub(r"\.0$","",v))' "$RUST_DIR/Cargo.toml" 2>/dev/null || echo 10.2.7)}"
 ARCH="${ARCH:-$(uname -m)}"
 case "$ARCH" in x86_64|amd64) APPIMAGE_ARCH=x86_64;; aarch64|arm64) APPIMAGE_ARCH=aarch64;; *) APPIMAGE_ARCH="$ARCH";; esac
 BINARY="${HG_BINARY:-$RUST_DIR/target/release/hg-gui}"

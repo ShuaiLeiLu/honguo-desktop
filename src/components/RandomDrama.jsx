@@ -1,4 +1,4 @@
-import { t, useLanguage } from '../i18n';
+import { t, useLanguage, getLanguage } from '../i18n';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Film, Play, RefreshCw } from './icons';
 import useMediaSources from './useMediaSources';
@@ -99,7 +99,8 @@ export default function RandomDrama({ active, refreshKey = 0, onNavigate }) {
     finally { if (!controller.signal.aborted) setResolving(false); }
   };
 
-  const sourceLabel = id => mediaSourceLabel(id, mediaSources);
+  const sourceLabel = id => t(mediaSourceLabel(id, mediaSources));
+  const listSeparator = getLanguage() === 'en' ? ', ' : '、';
   return <div className="random-drama">
     <div className="random-drama-toolbar">
       <p>{t("不想挑？把下一部交给短剧签筒。")}</p>
@@ -121,7 +122,7 @@ export default function RandomDrama({ active, refreshKey = 0, onNavigate }) {
         <div className="random-drama-result-copy"><p className="drama-source-label">{sourceLabel(selected.source)}{t(" · 随机抽取")}</p>
           <h3>{selected.series_title}</h3>
           {selected.episode_count > 0 && <p>{t("共 ")}{t(selected.episode_count)}{t(" 集")}</p>}
-          {selected.tags?.length > 0 && <p className="random-drama-tags">{selected.tags.join(' · ')}</p>}
+          {selected.tags?.length > 0 && <p className="random-drama-tags">{selected.tags.map(tag => t(tag)).join(' · ')}</p>}
           <div className="random-drama-actions">
             <button className="btn btn-primary" disabled={resolving || shaking} onClick={play}><Play size={16} />{t(resolving ? '正在打开…' : '在剧库播放')}</button>
             <button className="btn btn-outline" disabled={resolving || shaking} onClick={draw}><RefreshCw size={15} />{t("再抽一次")}</button>
@@ -136,7 +137,7 @@ export default function RandomDrama({ active, refreshKey = 0, onNavigate }) {
         listController.current?.abort(); setLoading(false); setError('已取消加载。可以重新加载，或换个来源。');
       }}>{t("取消加载")}</button></> : <>
         {error ? <p role="alert">{t(error)}</p> : <p>{t("签筒已装好 ")}{t(pool.length)}{t(" 部 · 不会连续抽到同一部")}</p>}
-        {unavailable.length > 0 && pool.length > 0 && <p>{unavailable.map(sourceLabel).join('、')}{t("暂未取到片单，本次从其余来源抽取。")}</p>}
+        {unavailable.length > 0 && pool.length > 0 && <p>{t('{0}暂未取到片单，本次从其余来源抽取。', [unavailable.map(sourceLabel).join(listSeparator)])}</p>}
         {(error || unavailable.length > 0) && <button className="drama-text-button" onClick={() => load(true)}>{t("重新加载片单")}</button>}
         {!pool.length && onNavigate && <button className="drama-text-button" onClick={() => onNavigate('download')}>{t("按剧名搜索")}</button>}
       </>}

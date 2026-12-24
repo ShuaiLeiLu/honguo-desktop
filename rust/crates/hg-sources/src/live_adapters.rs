@@ -3,7 +3,7 @@
 
 use crate::adapters::*;
 use crate::cover::normalize_cover_url;
-use crate::transport::{GuardedTransport, HttpTransport, SystemTransport};
+use crate::transport::{HttpTransport, SystemTransport};
 use crate::web_guard::is_public_media_url;
 use hg_net::http::HttpRequest;
 use regex::Regex;
@@ -119,8 +119,12 @@ fn https_url(value: Option<&Value>) -> String {
 }
 
 fn error_is_timeout(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
     error.contains("超时")
-        || error.to_ascii_lowercase().contains("timeout")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("etimedout")
+        || lower.contains("econnaborted")
         || error.contains("取消")
 }
 
@@ -826,10 +830,10 @@ fn reelshort_request<T: HttpTransport>(
     params: &[(String, String)],
     deadline: Option<i64>,
 ) -> Result<Value, String> {
-    let timeout =
-        remaining_timeout(deadline, 10000).map_err(|_| "ReelShort 加载超时，请重试".to_string())?;
+    let timeout = remaining_timeout(deadline, 10000)
+        .map_err(|_| "ReelShort 加载超时，请检查网络分流或代理后重试".to_string())?;
     let mut url = Url::parse(&format!("{REELSHORT_ORIGIN}{route}"))
-        .map_err(|_| "ReelShort 连接失败，请检查网络或稍后重试".to_string())?;
+        .map_err(|_| "ReelShort 连接失败，请检查网络分流或代理设置后重试".to_string())?;
     {
         let mut pairs = url.query_pairs_mut();
         for (key, value) in params {
@@ -843,7 +847,16 @@ fn reelshort_request<T: HttpTransport>(
         .timeout_ms(timeout)
         .max_redirects(0)
         .max_bytes(4 * 1024 * 1024);
-    let response = transport.send(&request)?;
+    let response = match transport.send(&request) {
+        Ok(response) => response,
+        Err(error) => {
+            return Err(if error_is_timeout(&error) {
+                "ReelShort 加载超时，请检查网络分流或代理后重试".to_string()
+            } else {
+                "ReelShort 连接失败，请检查网络分流或代理设置后重试".to_string()
+            });
+        }
+    };
     let status = response.status;
     if status == 403 || status == 451 {
         return Err(format!("ReelShort 当前地区或网络暂不可用（HTTP {status}）"));
@@ -852,7 +865,7 @@ fn reelshort_request<T: HttpTransport>(
         return Err("ReelShort 请求过于频繁，请稍后重试".to_string());
     }
     if !status_ok(status) {
-        return Err("ReelShort 连接失败，请检查网络或稍后重试".to_string());
+        return Err("ReelShort 连接失败，请检查网络分流或代理设置后重试".to_string());
     }
     let text = response.text();
     let props = parse_next_props(&text, "ReelShort 官网数据格式已变化，请等待适配")?;
@@ -984,7 +997,7 @@ pub fn reelshort_browse_list_with<T: HttpTransport>(
 }
 
 pub fn reelshort_browse_list(genre: &str, page: i64) -> Value {
-    reelshort_browse_list_with(&GuardedTransport::default(), genre, page)
+    reelshort_browse_list_with(&SystemTransport, genre, page)
 }
 
 pub fn reelshort_search_with<T: HttpTransport>(
@@ -1004,7 +1017,7 @@ pub fn reelshort_search_with<T: HttpTransport>(
         let data = reelshort_request(
             transport,
             "/search",
-            &[("keywords".to_string(), keywords)],
+            &[("keywords".to_string(), keywords.clone())],
             deadline,
         )?;
         let books = data
@@ -1012,7 +1025,24 @@ pub fn reelshort_search_with<T: HttpTransport>(
             .and_then(Value::as_array)
             .ok_or_else(|| "ReelShort 官网搜索格式已变化，请等待适配".to_string())?
             .clone();
-        reelshort_page_result(&books, page, &[])
+        let mut result = reelshort_page_result(&books, page, &[])?;
+        let empty = result
+            .get("results")
+            .and_then(Value::as_array)
+            .map(|array| array.is_empty())
+            .unwrap_or(true);
+        let has_cjk = keywords
+            .chars()
+            .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch));
+        if empty && has_cjk {
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert(
+                    "notice".into(),
+                    json!("ReelShort 为英文海外站，中文关键词可能搜不到内容，建议改用英文剧名或关键词搜索"),
+                );
+            }
+        }
+        Ok(result)
     })();
     match result {
         Ok(value) => value,
@@ -1021,7 +1051,7 @@ pub fn reelshort_search_with<T: HttpTransport>(
 }
 
 pub fn reelshort_search(keyword: &str, page: i64) -> Value {
-    reelshort_search_with(&GuardedTransport::default(), keyword, page, None)
+    reelshort_search_with(&SystemTransport, keyword, page, None)
 }
 
 fn reelshort_detail_with<T: HttpTransport>(
@@ -1068,7 +1098,7 @@ pub fn reelshort_fetch_episode_list_with<T: HttpTransport>(
 }
 
 pub fn reelshort_fetch_episode_list(series_id: &str) -> Result<Value, String> {
-    reelshort_fetch_episode_list_with(&GuardedTransport::default(), series_id)
+    reelshort_fetch_episode_list_with(&SystemTransport, series_id)
 }
 
 pub fn reelshort_fetch_play_url_single_with<T: HttpTransport>(
@@ -1127,7 +1157,7 @@ pub fn reelshort_fetch_play_url_single_with<T: HttpTransport>(
 }
 
 pub fn reelshort_fetch_play_url_single(vid: &str, sid: Option<&str>) -> Value {
-    reelshort_fetch_play_url_single_with(&GuardedTransport::default(), vid, sid)
+    reelshort_fetch_play_url_single_with(&SystemTransport, vid, sid)
 }
 
 // ===================== DramaBox =====================
@@ -1550,5 +1580,60 @@ mod tests {
         let forbidden =
             dramabox_search_with(&Mock::new(vec![(403, String::new())]), "love", 1, None);
         assert!(forbidden["error"].as_str().unwrap().contains("HTTP 403"));
+    }
+
+    struct FailingTransport {
+        error: String,
+    }
+    impl HttpTransport for FailingTransport {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, String> {
+            Err(self.error.clone())
+        }
+    }
+
+    #[test]
+    fn reelshort_cjk_empty_notice_and_proxy_error_messages() {
+        let empty_html = next_html(json!({"books": []}));
+        let found =
+            reelshort_search_with(&Mock::new(vec![(200, empty_html.clone())]), "总裁", 1, None);
+        assert_eq!(found["success"], true);
+        assert_eq!(found["results"], json!([]));
+        assert!(found["notice"].as_str().unwrap().contains("英文"));
+        let english = reelshort_search_with(&Mock::new(vec![(200, empty_html)]), "ceo", 1, None);
+        assert_eq!(english["success"], true);
+        assert!(english.get("notice").is_none());
+
+        let timeout = reelshort_search_with(
+            &FailingTransport {
+                error: "ETIMEDOUT".into(),
+            },
+            "love",
+            1,
+            None,
+        );
+        assert_eq!(timeout["success"], false);
+        assert_eq!(
+            timeout["error"],
+            "ReelShort 加载超时，请检查网络分流或代理后重试"
+        );
+        let refused = reelshort_search_with(
+            &FailingTransport {
+                error: "ECONNREFUSED".into(),
+            },
+            "love",
+            1,
+            None,
+        );
+        assert_eq!(refused["success"], false);
+        assert_eq!(
+            refused["error"],
+            "ReelShort 连接失败，请检查网络分流或代理设置后重试"
+        );
+        let unavailable =
+            reelshort_search_with(&Mock::new(vec![(503, String::new())]), "love", 1, None);
+        assert_eq!(
+            unavailable["error"],
+            "ReelShort 连接失败，请检查网络分流或代理设置后重试"
+        );
     }
 }

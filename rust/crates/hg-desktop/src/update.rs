@@ -422,14 +422,16 @@ pub fn is_win_portable_self_replace(platform: &str, env: &HashMap<String, String
     if platform != "win32" {
         return false;
     }
-    !resolve_portable_exe_path(platform, env).is_empty()
+    resolve_portable_update_target(platform, env, &default_exec_path()).is_some()
 }
 
 pub fn app_update_support(input: &UpdateSupportInput<'_>) -> UpdateSupport {
+    let portable_self_replace = input.platform == "win32"
+        && resolve_portable_update_target(input.platform, input.env, input.exec_path).is_some();
     let reason = if input.is_preview || !input.is_packaged {
         DEV_PREVIEW_REASON.to_string()
     } else if input.platform == "win32"
-        && !is_win_portable_self_replace(input.platform, input.env)
+        && !portable_self_replace
         && (input.portable_mode == "portable"
             || !input.portable_dir.is_empty()
             || input.env.contains_key("PORTABLE_EXECUTABLE_FILE")
@@ -544,6 +546,7 @@ pub struct UpdateServiceOptions {
 
 pub struct UpdateService {
     options: UpdateServiceOptions,
+    ppid: u32,
     inflight: Mutex<Option<Arc<WaitSlot<FetchOutcome>>>>,
     latest_release: Mutex<Option<AvailableRelease>>,
     download_generation: AtomicU64,
@@ -571,11 +574,31 @@ impl UpdateService {
     pub fn new(options: UpdateServiceOptions) -> Self {
         Self {
             options,
+            ppid: 0,
             inflight: Mutex::new(None),
             latest_release: Mutex::new(None),
             download_generation: AtomicU64::new(0),
             schedule: UpdateSchedule::default(),
         }
+    }
+
+    /// Parent process PID used by the Windows portable replacement helper.
+    /// Defaults to 0 when omitted.
+    pub fn with_ppid(mut self, ppid: u32) -> Self {
+        self.ppid = ppid;
+        self
+    }
+
+    pub fn ppid(&self) -> u32 {
+        self.ppid
+    }
+
+    pub fn resolve_portable_update_target(&self) -> Option<PortableUpdateTarget> {
+        win_portable::resolve_portable_update_target(
+            &self.options.platform,
+            &self.options.env,
+            &self.options.exec_path,
+        )
     }
 
     pub fn app_update_support(&self) -> Value {

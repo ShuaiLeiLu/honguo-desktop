@@ -8,9 +8,9 @@
   isolation: isolate;
 }
 
-/* 关灯模式：把沉浸刷剧舞台抬升到全屏暗幕（z-index: 40）之上，压暗左侧栏与四周浮层，但保留视频和控制栏原亮度 */
+/* 关灯模式：把沉浸刷剧舞台抬升到全屏暗幕之上，压暗左侧栏与四周浮层，但保留视频和控制栏原亮度 */
 .immersive-feed:has(.player-lights-stage) {
-  z-index: 45;
+  z-index: var(--z-stage-lights-content);
 }
 
 .immersive-feed:has(.player-lights-stage) .immersive-backdrop {
@@ -58,11 +58,11 @@
 }
 
 .immersive-player {
-  z-index: 1;
+  z-index: var(--z-content);
 }
 
 .immersive-overlay {
-  z-index: 20;
+  z-index: var(--z-stage-overlay);
   display: flex;
   flex-direction: column;
   pointer-events: none;
@@ -82,10 +82,15 @@
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
   gap: 24px;
-  padding: 22px 30px;
+  padding: 24px 32px;
   background: none;
   -webkit-app-region: drag;
   transition: opacity .18s ease, visibility .18s ease;
+}
+
+.immersive-feed:fullscreen .immersive-top,
+.platform-mac .immersive-feed.is-stage .immersive-top {
+  padding-top: max(32px, env(safe-area-inset-top));
 }
 
 .immersive-brand {
@@ -93,7 +98,7 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
-  font-size: 14px;
+  font-size: var(--font-subhead);
   font-weight: 700;
   letter-spacing: .04em;
 }
@@ -112,12 +117,12 @@
 
 .immersive-brand strong {
   max-width: min(28vw, 360px);
-  font-size: 14px;
+  font-size: var(--font-subhead);
 }
 
 .immersive-brand small {
   color: rgba(255, 255, 255, .58);
-  font-size: 10px;
+  font-size: var(--font-caption);
   font-weight: 400;
   letter-spacing: 0;
 }
@@ -127,7 +132,7 @@
   display: flex;
   justify-self: center;
   justify-content: center;
-  gap: 2px;
+  gap: 4px;
   min-width: 0;
   -webkit-app-region: no-drag;
 }
@@ -136,25 +141,24 @@
 .immersive-stage-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-height: 34px;
-  padding: 7px 13px;
+  gap: 8px;
+  min-height: 36px;
+  padding: 8px 12px;
   border: 1px solid rgba(255, 255, 255, .18);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   /* Avoid backdrop-filter over <video> so DirectComposition hardware overlays / Auto HDR stay active. */
   background: rgba(18, 20, 24, .76);
   color: rgba(255, 255, 255, .82);
-  box-shadow: 0 2px 10px rgba(0, 0, 0, .24);
 }
 
 .immersive-categories button {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   min-height: 32px;
-  padding: 6px 14px;
+  padding: 6px 16px;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: transparent;
   color: rgba(255, 255, 255, .76);
   text-shadow: 0 1px 6px rgba(0, 0, 0, .85);
@@ -179,7 +183,7 @@
 }
 
 .immersive-categories .immersive-search-trigger {
-  margin-left: 4px;
+  margin-inline-start: 4px;
   min-width: 32px;
   padding: 6px 8px;
   justify-content: center;
@@ -189,25 +193,22 @@
   filter: drop-shadow(0 1px 4px rgba(0, 0, 0, .85));
 }
 
-.immersive-categories .immersive-search-trigger:hover {
-  background: transparent;
-  color: #fff;
-}
-
+.immersive-categories .immersive-search-trigger:hover,
 .immersive-categories .immersive-search-trigger.active {
   background: transparent;
   color: #fff;
 }
 
+/* Floating overlay sheet: elevation only, no duplicate border (DESIGN.md §2.3). */
 .immersive-search-panel {
   align-self: center;
   width: min(520px, calc(100% - 48px));
   max-height: min(62vh, 460px);
   display: flex;
   flex-direction: column;
-  margin-top: -6px;
-  border: 1px solid rgba(255, 255, 255, .18);
-  border-radius: 16px;
+  margin-top: -4px;
+  border: 0;
+  border-radius: var(--radius-sheet);
   background: rgba(18, 20, 25, .95);
   box-shadow: 0 18px 48px rgba(0, 0, 0, .52);
   overflow: hidden;
@@ -218,7 +219,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 12px;
+  padding: 12px;
   border-bottom: 1px solid rgba(255, 255, 255, .1);
 }
 
@@ -233,7 +234,7 @@
   border: 0;
   background: transparent;
   color: #fff;
-  font-size: 14px;
+  font-size: var(--font-body);
   outline: none;
   box-shadow: none;
 }
@@ -264,7 +265,7 @@
   height: 28px;
   padding: 0;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: transparent;
   color: rgba(255, 255, 255, .66);
 }
@@ -277,18 +278,18 @@
 
 .immersive-search-submit {
   flex: none;
-  min-height: 30px;
-  padding: 0 14px;
+  min-height: 32px;
+  padding: 0 16px;
   border: 0;
-  border-radius: 999px;
-  background: #e53935;
+  border-radius: var(--radius-pill);
+  background: var(--primary);
   color: #fff;
-  font-size: 12px;
+  font-size: var(--font-label);
   font-weight: 600;
 }
 
 .immersive-search-submit:hover:not(:disabled) {
-  background: #f04844;
+  background: var(--primary-hover);
 }
 
 .immersive-search-submit:disabled {
@@ -311,7 +312,7 @@
   margin: 0;
   padding: 20px 16px;
   color: rgba(255, 255, 255, .72);
-  font-size: 13px;
+  font-size: var(--font-body);
 }
 
 .immersive-search-status.is-error {
@@ -321,7 +322,7 @@
 .immersive-search-results {
   display: flex;
   flex-direction: column;
-  padding: 6px;
+  padding: 8px;
   gap: 4px;
 }
 
@@ -330,12 +331,12 @@
   align-items: center;
   gap: 12px;
   width: 100%;
-  padding: 8px 10px;
+  padding: 8px 12px;
   border: 0;
-  border-radius: 10px;
+  border-radius: var(--radius);
   background: transparent;
   color: #fff;
-  text-align: left;
+  text-align: start;
 }
 
 .immersive-search-item:hover {
@@ -347,7 +348,7 @@
   flex: none;
   width: 40px;
   height: 54px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   object-fit: cover;
   background: rgba(255, 255, 255, .08);
 }
@@ -362,7 +363,7 @@
 .immersive-search-item-meta {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
   flex: 1;
 }
@@ -375,13 +376,13 @@
 }
 
 .immersive-search-item-meta strong {
-  font-size: 14px;
+  font-size: var(--font-subhead);
   font-weight: 600;
 }
 
 .immersive-search-item-meta small {
   color: rgba(255, 255, 255, .6);
-  font-size: 12px;
+  font-size: var(--font-label);
 }
 
 .immersive-search-foot {
@@ -392,12 +393,12 @@
 }
 
 .immersive-search-full-link {
-  padding: 4px 10px;
+  padding: 4px 12px;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: rgba(255, 255, 255, .08);
   color: rgba(255, 255, 255, .82);
-  font-size: 12px;
+  font-size: var(--font-label);
 }
 
 .immersive-search-full-link:hover {
@@ -406,7 +407,7 @@
 }
 
 .immersive-refresh {
-  font-size: 12px;
+  font-size: var(--font-label);
 }
 
 .immersive-top-actions {
@@ -421,12 +422,13 @@
 .immersive-stage-toggle {
   border-color: rgba(255, 255, 255, .34);
   color: #fff;
-  font-size: 12px;
+  font-size: var(--font-label);
 }
 
 .immersive-start {
-  width: min(680px, calc(100% - 220px));
-  margin: auto 0 auto 7vw;
+  width: min(640px, calc(100% - 220px));
+  margin-block: auto;
+  margin-inline: 7vw 0;
   transform: translateY(-24px);
   text-shadow: 0 2px 18px rgba(0, 0, 0, .7);
 }
@@ -434,51 +436,51 @@
 .immersive-kicker {
   margin: 0 0 12px;
   color: rgba(255, 255, 255, .72);
-  font-size: 12px;
+  font-size: var(--font-label);
   letter-spacing: .14em;
 }
 
 .immersive-start h1 {
   margin: 0;
-  font-size: 48px;
-  line-height: 1.08;
-  letter-spacing: -.045em;
+  font-size: var(--font-title);
+  line-height: 1.2;
+  letter-spacing: -.035em;
   text-wrap: balance;
 }
 
 .immersive-tags {
   margin: 12px 0 0;
   color: rgba(255, 255, 255, .72);
-  font-size: 12px;
+  font-size: var(--font-label);
   line-height: 1.7;
 }
 
 .immersive-intro {
   display: -webkit-box;
-  max-width: 62ch;
-  margin: 18px 0 0;
+  max-width: 640px;
+  margin: 16px 0 0;
   overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
   color: rgba(255, 255, 255, .78);
   line-height: 1.8;
-  font-size: 14px;
+  font-size: var(--font-body);
 }
 
 .immersive-play {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 9px;
+  gap: 8px;
   min-width: 144px;
-  min-height: 46px;
-  margin-top: 26px;
-  padding: 10px 20px;
+  min-height: 44px;
+  margin-top: 24px;
+  padding: 12px 20px;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: #fff;
   color: #17181b;
-  font-size: 14px;
+  font-size: var(--font-subhead);
   font-weight: 700;
   box-shadow: 0 14px 42px rgba(0, 0, 0, .42);
 }
@@ -494,7 +496,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 12px;
-  margin-top: 28px;
+  margin-top: 24px;
   color: rgba(255, 255, 255, .82);
 }
 
@@ -506,9 +508,9 @@
 .immersive-actions {
   position: absolute;
   top: 50%;
-  right: 22px;
+  inset-inline-end: 20px;
   display: grid;
-  gap: 14px;
+  gap: 12px;
   transform: translateY(-34%);
   transition: opacity .18s ease, visibility .18s ease;
 }
@@ -516,9 +518,9 @@
 .immersive-actions button {
   display: grid;
   justify-items: center;
-  gap: 3px;
+  gap: 4px;
   min-width: 44px;
-  padding: 7px 6px;
+  padding: 8px 6px;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -542,24 +544,24 @@
 }
 
 .immersive-actions span {
-  font-size: 9px;
+  font-size: var(--font-caption);
   white-space: nowrap;
 }
 
 .immersive-actions small {
   color: rgba(255, 255, 255, .86);
-  font-size: 11px;
+  font-size: var(--font-caption);
   font-variant-numeric: tabular-nums;
 }
 
 .immersive-context-menu {
   position: absolute;
-  z-index: 30;
+  z-index: var(--z-stage-menu);
   min-width: 124px;
-  padding: 5px;
-  border-radius: 10px;
+  padding: 4px;
+  border: 0;
+  border-radius: var(--radius);
   background: rgba(22, 24, 30, .96);
-  border: 1px solid rgba(255, 255, 255, .14);
   box-shadow: 0 10px 28px rgba(0, 0, 0, .48);
   pointer-events: auto;
 }
@@ -571,10 +573,10 @@
   width: 100%;
   padding: 8px 12px;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: #fff;
-  font-size: 13px;
+  font-size: var(--font-body);
   cursor: pointer;
 }
 
@@ -589,7 +591,7 @@
   justify-content: space-between;
   gap: 24px;
   margin-top: auto;
-  padding: 18px 108px 30px 34px;
+  padding: 20px 108px 32px 32px;
   background: linear-gradient(0deg, rgba(4, 5, 7, .36), transparent 68%);
   text-shadow: 0 2px 16px rgba(0, 0, 0, .8);
   transition: opacity .18s ease, visibility .18s ease;
@@ -616,25 +618,25 @@
 }
 
 .immersive-title-row strong {
-  font-size: 20px;
+  font-size: var(--font-section);
 }
 
 .immersive-title-row span,
 .immersive-hint {
   color: rgba(255, 255, 255, .6);
-  font-size: 11px;
+  font-size: var(--font-caption);
   font-variant-numeric: tabular-nums;
 }
 
 .immersive-bottom-intro {
   display: -webkit-box;
-  max-width: 64ch;
+  max-width: 640px;
   margin: 8px 0 0;
   overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   color: rgba(255, 255, 255, .68);
-  font-size: 12px;
+  font-size: var(--font-label);
   line-height: 1.7;
 }
 
@@ -648,16 +650,16 @@
   position: absolute;
   left: 50%;
   bottom: 116px;
-  z-index: 30;
+  z-index: var(--z-stage-menu);
   display: flex;
   align-items: center;
   gap: 12px;
-  max-width: min(680px, calc(100% - 48px));
-  padding: 10px 14px;
-  border-radius: 10px;
+  max-width: min(640px, calc(100% - 48px));
+  padding: 12px 16px;
+  border-radius: var(--radius);
   background: rgba(20, 22, 26, .92);
   color: #fff;
-  font-size: 12px;
+  font-size: var(--font-label);
   line-height: 1.6;
   box-shadow: 0 12px 34px rgba(0, 0, 0, .35);
   transform: translateX(-50%);
@@ -676,9 +678,9 @@
 
 .immersive-comments {
   position: absolute;
-  z-index: 50;
+  z-index: var(--z-stage-drawer);
   top: 0;
-  right: 0;
+  inset-inline-end: 0;
   bottom: 0;
   width: min(440px, calc(100% - 74px));
   display: flex;
@@ -694,8 +696,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
-  padding: 18px;
+  gap: 16px;
+  padding: 20px;
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border-muted);
 }
@@ -723,14 +725,14 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 4px 18px 18px;
+  padding: 4px 20px 20px;
 }
 
 .immersive-comment {
   display: grid;
   grid-template-columns: 34px minmax(0, 1fr);
-  gap: 10px;
-  padding: 15px 0;
+  gap: 12px;
+  padding: 16px 0;
   border-bottom: 1px solid var(--border-muted);
 }
 
@@ -742,7 +744,7 @@
   border-radius: 50%;
   background: var(--accent-soft);
   color: var(--accent-text);
-  font-size: 13px;
+  font-size: var(--font-body);
   font-weight: 700;
 }
 
@@ -757,7 +759,7 @@
   min-width: 0;
   overflow: hidden;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--font-label);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -765,16 +767,16 @@
 .immersive-comment-meta span {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   flex-shrink: 0;
   color: var(--text-tertiary);
-  font-size: 11px;
+  font-size: var(--font-caption);
 }
 
 .immersive-comment p {
-  margin: 6px 0 8px;
+  margin: 8px 0;
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--font-body);
   line-height: 1.75;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
@@ -782,13 +784,13 @@
 
 .immersive-comment small {
   color: var(--text-tertiary);
-  font-size: 10px;
+  font-size: var(--font-caption);
 }
 
 .immersive-comment-limit {
   margin: 16px 0 0;
   color: var(--text-tertiary);
-  font-size: 11px;
+  font-size: var(--font-caption);
   line-height: 1.6;
   text-align: center;
 }
@@ -798,11 +800,11 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  gap: 10px;
+  gap: 12px;
   min-height: 160px;
   margin: 0;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--font-label);
   text-align: center;
 }
 
@@ -818,7 +820,7 @@
   align-items: end;
   gap: 8px;
   flex-shrink: 0;
-  padding: 12px 18px 16px;
+  padding: 12px 20px 16px;
   border-top: 1px solid var(--border-muted);
   background: var(--bg-elevated);
 }
@@ -827,18 +829,18 @@
   min-height: 48px;
   max-height: 90px;
   resize: none;
-  padding: 10px 12px;
+  padding: 12px;
   border: 1px solid var(--border-default);
-  border-radius: 10px;
+  border-radius: var(--radius);
   background: var(--bg-inset);
   color: var(--text-primary);
 }
 
 .immersive-comment-compose button {
-  min-height: 38px;
-  padding: 8px 14px;
+  min-height: 36px;
+  padding: 8px 16px;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--radius);
   background: var(--accent);
   color: #fff;
   opacity: .45;
@@ -850,7 +852,7 @@
   background: transparent;
   color: inherit;
   font: inherit;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
   pointer-events: auto;
   transition: opacity .15s ease;
@@ -867,7 +869,7 @@
   display: inline-flex;
   align-items: center;
   flex-wrap: nowrap;
-  gap: 6px;
+  gap: 8px;
 }
 
 .immersive-drawer-tabs button {
@@ -875,12 +877,12 @@
   height: auto;
   flex-shrink: 0;
   white-space: nowrap;
-  padding: 5px 10px;
+  padding: 6px 12px;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-secondary);
-  font-size: 13px;
+  font-size: var(--font-body);
   font-weight: 600;
   line-height: 1.3;
   cursor: pointer;
@@ -899,8 +901,8 @@
 
 .immersive-detail-hero {
   display: flex;
-  gap: 14px;
-  padding-bottom: 14px;
+  gap: 16px;
+  padding-bottom: 16px;
   border-bottom: 1px solid var(--border-muted);
 }
 
@@ -909,7 +911,7 @@
   height: 98px;
   flex-shrink: 0;
   object-fit: cover;
-  border-radius: 8px;
+  border-radius: var(--radius);
   background: var(--bg-inset);
 }
 
@@ -922,7 +924,7 @@
 
 .immersive-detail-summary h3 {
   margin: 0;
-  font-size: 16px;
+  font-size: var(--font-card);
   line-height: 1.35;
   color: var(--text-primary);
 }
@@ -937,57 +939,57 @@
 .immersive-detail-score {
   display: inline-flex;
   align-items: baseline;
-  gap: 3px;
+  gap: 4px;
   padding: 2px 8px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: var(--accent-soft);
   color: var(--accent-text);
 }
 
 .immersive-detail-score strong {
-  font-size: 15px;
+  font-size: var(--font-subhead);
   font-weight: 700;
 }
 
 .immersive-detail-score small {
-  font-size: 11px;
+  font-size: var(--font-caption);
 }
 
 .immersive-detail-chip {
   padding: 2px 8px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: var(--bg-inset);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--font-label);
 }
 
 .immersive-detail-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
 }
 
 .immersive-detail-tags span {
-  padding: 2px 7px;
-  border-radius: 999px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
   border: 1px solid var(--border-muted);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--font-caption);
 }
 
 .immersive-detail-intro {
-  margin: 12px 0 14px;
+  margin: 12px 0 16px;
   color: var(--text-secondary);
-  font-size: 13px;
+  font-size: var(--font-body);
   line-height: 1.7;
   white-space: pre-wrap;
 }
 
 .immersive-detail-section-head {
-  padding: 10px 0 6px;
+  padding: 12px 0 8px;
   border-top: 1px solid var(--border-muted);
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--font-body);
 }
 
 .immersive-feed.has-comments .immersive-backdrop,
@@ -1004,14 +1006,14 @@
 
 .immersive-feed.is-stage {
   position: fixed;
-  z-index: 80;
+  z-index: var(--z-immersive);
   inset: 0;
 }
 
 .immersive-feed.is-stage::before {
   content: "";
   position: absolute;
-  z-index: 60;
+  z-index: var(--z-stage-drag);
   inset: 0 0 auto;
   height: 24px;
   -webkit-app-region: drag;
@@ -1064,14 +1066,14 @@
 
 /* Keep an open player menu above the immersive header instead of covering its title. */
 .immersive-player:has(.player-controls-menu, .player-controls-popover) {
-  z-index: 25;
+  z-index: var(--z-stage-popover);
 }
 
-@media (max-width: 900px) {
+@media (max-width: 1060px) {
   .immersive-top {
     grid-template-columns: auto 1fr;
     gap: 12px;
-    padding: 18px 20px;
+    padding: 20px;
   }
   .immersive-categories {
     grid-column: 1 / -1;
@@ -1085,10 +1087,10 @@
   }
   .immersive-start {
     width: calc(100% - 132px);
-    margin-left: 28px;
+    margin-inline-start: 28px;
   }
   .immersive-actions {
-    right: 16px;
+    inset-inline-end: 16px;
   }
   .immersive-bottom {
     padding-inline: 24px 88px;
@@ -1104,7 +1106,7 @@
   }
 }
 
-@media (max-width: 600px) {
+@media (max-width: 760px) {
   .immersive-intro,
   .immersive-bottom-intro,
   .immersive-hint {
@@ -1115,13 +1117,13 @@
   }
   .immersive-actions button {
     min-width: 48px;
-    padding: 7px 5px;
+    padding: 8px 4px;
   }
   .immersive-actions span {
     display: none;
   }
   .immersive-bottom {
-    padding: 50px 76px 22px 20px;
+    padding: 48px 76px 24px 20px;
   }
   .immersive-feed.is-playing .immersive-bottom {
     padding-bottom: 104px;

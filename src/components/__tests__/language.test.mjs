@@ -44,6 +44,17 @@ test('English UI translates messages while preserving dynamic source titles and 
 test('English fragments preserve separation from adjacent numbers', () => {
   assert.equal(translate('共') + 49 + translate('集'), 'Total 49 episodes ');
   assert.match(translate(' 正在下载…'), /^ /);
+  assert.equal(translate('1 个同时编码'), '1 concurrent encode');
+  assert.equal(translate(' 个同时编码'), ' concurrent encodes');
+  assert.equal(translate('同时编码 '), 'Concurrent encodes: ');
+  assert.equal(
+    translate('同时编码 ') + 1 + translate(' 个视频（保存后立即生效）。多核 CPU 可适当调高以加快下载编码统一速度，建议 1~4。'),
+    'Concurrent encodes: 1 (takes effect immediately after saving). Multi-core CPUs can raise this to speed up download codec unification; 1–4 recommended.',
+  );
+  assert.equal(translate('后台转码 '), 'BG Transcode ');
+  assert.equal(translate('后台转码'), 'Background transcode');
+  assert.equal(translate(' · 可用'), ' · Available');
+  assert.equal(translate(' 秒后自动继续'), 's automatically');
 });
 
 import { formatMessage } from '../../i18n/translator.mjs';
@@ -164,6 +175,27 @@ test('Traditional Chinese dictionary covers all English keys and templates with 
   assert.equal(translateTw('刷新片单'), '重新整理片單');
   assert.equal(translateTw('剧名'), '劇名');
   assert.equal(translateTw('集数'), '集數');
+  assert.equal(translateTw('1 个同时编码'), '1 個同時編碼');
+  assert.equal(translateTw(' 个同时编码'), ' 個同時編碼');
+  assert.equal(translateTw('后台转码 '), '背景轉碼 ');
+});
+
+test('app update notice titles and unsupported reasons translate cleanly in English while preserving zh-CN format', () => {
+  assert.equal(translate('发现新版本 v{0}', ['10.2.8']), 'New version v10.2.8 available');
+  assert.equal(translate('新版 v{0} 已下载', ['10.2.8']), 'v10.2.8 downloaded');
+  assert.equal(translate('正在下载 v{0}', ['10.2.8']), 'Downloading v10.2.8');
+  assert.equal(formatMessage('发现新版本 v{0}', ['10.2.8']), '发现新版本 v10.2.8');
+  assert.equal(formatMessage('新版 v{0} 已下载', ['10.2.8']), '新版 v10.2.8 已下载');
+  assert.equal(formatMessage('正在下载 v{0}', ['10.2.8']), '正在下载 v10.2.8');
+  for (const key of [
+    '开发或预览版本不支持应用内安装，请使用正式安装版。',
+    '便携版需手动更新。请先退出旧程序，再运行发布页中的 setup 安装包，并从安装后生成的快捷方式启动；安装版支持后续应用内更新。若仍用便携版，请完整解压新版并直接运行新版文件。',
+    '当前系统请前往发布页手动更新。',
+    '请先将应用放入“应用程序”文件夹后重新打开，再使用应用内更新。',
+    '无法打开下载页，请稍后重试。',
+  ]) {
+    assert.doesNotMatch(translate(key), /[\u4e00-\u9fff]/, key);
+  }
 });
 
 

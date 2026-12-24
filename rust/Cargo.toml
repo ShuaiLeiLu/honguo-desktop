@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "10.2.4"
+version = "10.2.7"
 edition = "2021"
 license = "GPL-3.0"
 repository = "https://github.com/ShuaiLeiLu/honguo-desktop"

@@ -854,7 +854,7 @@ function SettingsPage({ active = true, preview = false, appInfo = null, wakeRegi
             onChange={(e) => update('max_concurrent_transcode', parseInt(e.target.value, 10))}
           >
             {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
-              <option key={n} value={n}>{t(n)}{t(" 个同时编码")}</option>
+              <option key={n} value={n}>{n === 1 ? t("1 个同时编码") : <>{t(n)}{t(" 个同时编码")}</>}</option>
             ))}
           </select>
           <p className="settings-hint">{t("同时编码 ")}<b>{settings.max_concurrent_transcode || 1}</b>{t(" 个视频（保存后立即生效）。多核 CPU 可适当调高以加快下载编码统一速度，建议 1~4。")}</p>

@@ -10,13 +10,13 @@ if (-not $Version) {
   if ($cargoText -match '(?m)^\s*version\s*=\s*"([^"]+)"') {
     $Version = ($Matches[1] -replace '\.0$','')
   } else {
-    $Version = "10.2.4"
+    $Version = "10.2.7"
   }
 }
 $Binary = if ($env:HG_BINARY) { $env:HG_BINARY } else { Join-Path $RustDir "target\release\hg-gui.exe" }
 if (-not (Test-Path $Binary)) { throw "Rust GUI binary missing: $Binary" }
 $Stage = Join-Path $RustDir "dist\rust-windows-$Arch"
-$Portable = Join-Path $Stage "Hongguo-$Version-win-$Arch-portable"
+$Portable = Join-Path $Stage "红果短剧-$Version"
 if (Test-Path $Portable) { Remove-Item -Recurse -Force $Portable }
 New-Item -ItemType Directory -Force -Path (Join-Path $Portable "bin") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $Portable "licenses") | Out-Null
@@ -38,9 +38,14 @@ It is unsigned / not code-signed. Bundled FFmpeg/Librempeg are GPL-licensed;
 matching corresponding-source archives are published alongside the release
 assets. Windows may show a SmartScreen prompt on first launch.
 "@
+Set-Content -Path (Join-Path $Portable "portable.marker") -Encoding UTF8 -Value "portable"
+if (Test-Path (Join-Path $Portable "data")) { throw "Unexpected data directory leaked into portable stage: $Portable" }
 $Zip = Join-Path $Stage "hongguo-downloader-$Version-win-$Arch.zip"
 if (Test-Path $Zip) { Remove-Item -Force $Zip }
-Compress-Archive -Path (Join-Path $Portable "*") -DestinationPath $Zip -CompressionLevel Optimal
+Compress-Archive -Path $Portable -DestinationPath $Zip -CompressionLevel Optimal
+if (Test-Path (Join-Path $Portable "data")) { throw "Unexpected data directory leaked into portable stage after zip assembly: $Portable" }
+# The marker belongs only to the portable directory ZIP, never to the NSIS installer.
+Remove-Item -LiteralPath (Join-Path $Portable "portable.marker") -Force
 # Optional NSIS installer (full setup matching original artifact naming) when makensis exists.
 $Nsi = Join-Path $Stage "installer.nsi"
 $Setup = Join-Path $Stage "hongguo-downloader-$Version-win-$Arch-setup.exe"

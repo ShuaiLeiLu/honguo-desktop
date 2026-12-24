@@ -290,5 +290,10 @@
   "第 {0} 集已加入下载队列（同步下载弹幕）": "Episode {0} added to download queue (with danmaku)",
   "第 {0} 集已在队列中（同步下载弹幕）": "Episode {0} is already in queue (with danmaku)",
   "已将 {0} 集加入下载队列（同步下载弹幕）": "Queued {0} episodes (with danmaku)",
-  "已把 {0} 集加入下载队列（同步下载弹幕）": "Queued {0} episodes (with danmaku)"
+  "已把 {0} 集加入下载队列（同步下载弹幕）": "Queued {0} episodes (with danmaku)",
+  " · 已合并弹幕 {0} 条": " · Danmaku merged: {0}",
+  "弹幕合并失败：{0}": "Danmaku merge failed: {0}",
+  "（{0}/{1} 集含弹幕，无弹幕集数按时长自动隔开）": "({0}/{1} episodes have danmaku; episodes without danmaku are spaced by duration)",
+  "提醒：当前仅已下载 {0} 集": "Notice: only {0} episodes downloaded so far",
+  "已检查：共 {0} 集，当前分集连续完整。": "Checked: {0} episodes; the current selection is continuous."
 }

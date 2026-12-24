@@ -683,7 +683,7 @@ function DownloadManager({ onNavigate, active = true }) {
       </div>
 
       <div className="dm-usage-notice" role="note" aria-label={t("下载风险与使用倡议")}>
-        <p><strong>{t("临时故障会自动重试。")}</strong>{t("红果片源下载遇到断网、超时或传输不完整时，普通故障最多追加 3 次重试，分别等待 10、30、60 秒；注册拒绝或空响应最多追加 6 轮重试，分别等待 15、30、60、120、300、600 秒；来源暂不可用时等待 3、8、15 分钟。等待期间可停止或手动重试，但共享冷却可能让手动重试延后开始。权限限制、磁盘错误等需手动处理；重试后仍失败的任务会保留。")}</p>
+        <p><strong>{t("临时故障会自动重试。")}</strong>{getLanguage() === 'en' ? ' ' : ''}{t("红果片源下载遇到断网、超时或传输不完整时，普通故障最多追加 3 次重试，分别等待 10、30、60 秒；注册拒绝或空响应最多追加 6 轮重试，分别等待 15、30、60、120、300、600 秒；来源暂不可用时等待 3、8、15 分钟。等待期间可停止或手动重试，但共享冷却可能让手动重试延后开始。权限限制、磁盘错误等需手动处理；重试后仍失败的任务会保留。")}</p>
         <p>{t("本软件用于学习研究，建议体验后 24 小时内自行删除；请勿冒充官方或以虚假授权名义收费。开源权利义务以 GPLv3 为准。上述倡议不代表获得平台或版权方授权，也不构成免责承诺。")}</p>
       </div>
 
@@ -816,7 +816,7 @@ function DownloadManager({ onNavigate, active = true }) {
           </div>
         )}
         {onNavigate && (
-          <button className="btn btn-primary dm-toolbar-end" onClick={() => onNavigate('download')}>
+          <button className="btn btn-outline dm-toolbar-end" onClick={() => onNavigate('download')}>
             <Film size={15} />{t("添加下载")}</button>
         )}
       </div>
@@ -1056,7 +1056,7 @@ function DownloadManager({ onNavigate, active = true }) {
             <div className="player-confirm-msg">
               <p>{t("将《")}{(seriesList.find((series) => String(series.series_id) === mergeSeriesId)?.series_title || t('所选短剧'))}{t("》的全部已下载分集合并为一个 mp4。未下载的分集不会自动补齐。")}</p>
               {mergePreview && (mergePreview.missingEpisodes?.length > 0 || mergePreview.pendingCount > 0) && (
-                <p className="alert-error" role="alert" style={{ background: 'rgba(245, 158, 11, 0.14)', borderColor: 'rgba(245, 158, 11, 0.45)', color: 'var(--warning, #d97706)' }}>
+                <p className="alert-error" role="alert" style={{ background: 'var(--warning-bg)', borderColor: 'var(--warning-border)', color: 'var(--warning)' }}>
                   {t("提醒：当前仅已下载 ")}{mergePreview.downloadedCount}{mergePreview.expectedTotal > 0 ? ` / ${mergePreview.expectedTotal}` : ''}{t(" 集")}
                   {mergePreview.missingEpisodes?.length > 0 ? `${t("，缺少 ")}${mergePreview.missingSummary}` : ''}
                   {mergePreview.pendingCount > 0 ? `${t("（另有 ")}${mergePreview.pendingCount}${t(" 集尚未下载完成）")}` : ''}

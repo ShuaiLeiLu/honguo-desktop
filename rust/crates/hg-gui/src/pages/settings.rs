@@ -1962,6 +1962,12 @@ impl HgGuiApp {
                 }
             }
         }
+        let sidebar_hint = if self.pure_watch_mode {
+            "当前已开启“纯刷剧模式”，热播推荐、沉浸刷剧与红果账号入口已隐藏；关闭上方“纯刷剧模式”即可恢复显示。"
+        } else {
+            "自由开启或关闭侧边栏功能入口，立即生效并记住；“软件设置”始终保留。"
+        };
+        caption(ui, p, translate(sidebar_hint));
     }
 
     fn settings_boss_key(&mut self, ui: &mut Ui, ctx: &Context, p: &Palette) {
@@ -2951,6 +2957,7 @@ impl HgGuiApp {
             let mut order = self.settings.source_order.clone();
             let mut changed_order = false;
             for (idx, id) in order.clone().iter().enumerate() {
+                let probe = self.settings.source_probes.get(id).cloned().unwrap_or(Value::Null);
                 ui.horizontal_wrapped(|ui| {
                     badge(ui, p, &format!("#{}", idx + 1), p.accent_text, p.accent_soft);
                     ui.label(RichText::new(translate(&Self::source_label(id))).strong());
@@ -2961,7 +2968,6 @@ impl HgGuiApp {
                         action = Some(("set_disabled", json!({"disabled": if disabled { self.settings.source_disabled.iter().filter(|x| *x != id).cloned().collect::<Vec<_>>() } else { let mut d = self.settings.source_disabled.clone(); d.push(id.clone()); d }})));
                     }
                     if chip(ui, p, "探测", false).clicked() { action = Some(("test_source", json!({"id": id}))); }
-                    let probe = self.settings.source_probes.get(id).cloned().unwrap_or(Value::Null);
                     if !probe.is_null() {
                         status_badge(ui, p, &jstr(&probe, "status"));
                         caption(
@@ -2975,6 +2981,13 @@ impl HgGuiApp {
                 );
                     }
                 });
+                if jstr(&probe, "status") == "fail" && !jstr(&probe, "error").is_empty() {
+                    ui.label(
+                        RichText::new(translate(&jstr(&probe, "error")))
+                            .size(11.0)
+                            .color(p.danger),
+                    );
+                }
             }
             if changed_order {
                 self.settings.source_order = order.clone();

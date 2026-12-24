@@ -6,7 +6,7 @@ use crate::live_adapters::{
     dramabox_search_with, hema_search_with, reelshort_search_with, xifan_search_with,
 };
 use crate::models::normalize_search_text;
-use crate::transport::HttpTransport;
+use crate::transport::{HttpTransport, SystemTransport};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const APP_SEARCH_COOLDOWN_MS: i64 = 2 * 60 * 1000;
 pub const NEW_RELEASE_COOLDOWN_MS: i64 = 30 * 1000;
+pub const WEB_SEARCH_COOLDOWN_MS: i64 = 60 * 1000;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -27,7 +28,7 @@ fn is_web_network_failure(message: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)ERR_CONNECTION_|ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|network|连接|超时|socket",
+            r"(?i)ERR_CONNECTION_|ERR_TIMED_OUT|ERR_NAME_NOT_RESOLVED|ERR_SSL_|ERR_TUNNEL_|ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|network|连接|超时|socket",
         )
         .unwrap()
     })
@@ -216,6 +217,8 @@ pub struct HongguoSearchConfig {
     pub fuzzy: bool,
     pub app_search_enabled: bool,
     pub app_search_before_web: bool,
+    pub web_search_cooldown_until: i64,
+    pub app_search_cooldown_until: i64,
     pub app_search: Option<Box<dyn FnMut(&str, i64) -> Result<Value, String>>>,
     pub new_releases: Option<Box<dyn FnMut(&str) -> Result<Value, String>>>,
 }
@@ -226,6 +229,8 @@ impl Default for HongguoSearchConfig {
             fuzzy: true,
             app_search_enabled: false,
             app_search_before_web: false,
+            web_search_cooldown_until: 0,
+            app_search_cooldown_until: 0,
             app_search: None,
             new_releases: None,
         }
@@ -242,18 +247,33 @@ pub fn search_hongguo_aggregate_with<T: HttpTransport>(
 ) -> Value {
     let search_query = normalized_search_title(keyword);
     let app_deadline = deadline_ms.map(|d| d.min(now + 8000)).unwrap_or(now + 8000);
+    let web_in_cooldown = now < config.web_search_cooldown_until;
+    let app_search_allowed = page == 1 && config.app_search.is_some();
+    let app_in_cooldown = now < config.app_search_cooldown_until;
+    let app_enabled = app_search_allowed && config.app_search_enabled && !app_in_cooldown;
+    let prefer_app_during_web_cooldown =
+        app_search_allowed && !app_enabled && !app_in_cooldown && web_in_cooldown;
+    let skip_web_on_cooldown = web_in_cooldown && app_search_allowed;
+    let run_pre_app = app_search_allowed
+        && ((app_enabled && config.app_search_before_web)
+            || (web_in_cooldown && (app_enabled || prefer_app_during_web_cooldown)));
     let mut app_error = String::new();
     let mut app_supplement = 0u64;
-    if page == 1 && config.app_search_enabled && config.app_search_before_web {
+    let mut app_search_succeeded_empty = false;
+    let mut app_pre_results: Option<Value> = None;
+    if run_pre_app {
         if let Some(app_search) = config.app_search.as_mut() {
             match app_search(keyword, app_deadline) {
                 Ok(app) => {
+                    config.app_search_cooldown_until = 0;
                     let results = app
                         .get("results")
                         .and_then(Value::as_array)
                         .cloned()
                         .unwrap_or_default();
-                    if !results.is_empty() && has_title_match(&results, &search_query) {
+                    if !results.is_empty()
+                        && (has_title_match(&results, &search_query) || skip_web_on_cooldown)
+                    {
                         let mut out = app;
                         out["via"] = json!("app");
                         out["pageTitle"] = json!("");
@@ -261,18 +281,43 @@ pub fn search_hongguo_aggregate_with<T: HttpTransport>(
                         out["meta"] = json!({"total": results.len(), "page": 1, "hasMore": has_more, "relaxed": false});
                         return out;
                     }
-                    app_error = if results.is_empty() {
-                        "App 搜索没有返回结果".into()
+                    if skip_web_on_cooldown {
+                        let mut out = app;
+                        out["success"] = json!(true);
+                        out["results"] = json!([]);
+                        out["via"] = json!("app");
+                        out["channel"] = json!("app");
+                        out["page"] = json!(1);
+                        out["total"] = json!(0);
+                        out["totalPages"] = json!(0);
+                        out["hasMore"] = json!(false);
+                        out["nextPage"] = Value::Null;
+                        out["cursor"] = Value::Null;
+                        out["pageTitle"] = json!("");
+                        out["meta"] =
+                            json!({"total": 0, "page": 1, "hasMore": false, "relaxed": false});
+                        return out;
+                    }
+                    if !results.is_empty() {
+                        let mut pre = app;
+                        pre["via"] = json!("app");
+                        pre["pageTitle"] = json!("");
+                        let has_more = pre.get("hasMore") == Some(&Value::Bool(true));
+                        pre["meta"] = json!({"total": results.len(), "page": 1, "hasMore": has_more, "relaxed": false});
+                        app_pre_results = Some(pre);
+                        app_error = "App 搜索没有标题匹配".into();
                     } else {
-                        "App 搜索没有标题匹配".into()
-                    };
+                        app_search_succeeded_empty = true;
+                        app_error = "App 搜索没有返回结果".into();
+                    }
                 }
                 Err(error) => {
+                    config.app_search_cooldown_until = now + APP_SEARCH_COOLDOWN_MS;
                     app_error = if error.is_empty() {
                         "App 搜索不可用".into()
                     } else {
                         error
-                    }
+                    };
                 }
             }
         }
@@ -334,11 +379,13 @@ pub fn search_hongguo_aggregate_with<T: HttpTransport>(
                 && config.fuzzy
                 && !has_title_match(&results, &search_query)
                 && app_error.is_empty()
+                && now >= config.app_search_cooldown_until
                 && app_deadline - now >= 1000
             {
                 if let Some(app_search) = config.app_search.as_mut() {
                     match app_search(keyword, app_deadline) {
                         Ok(app) => {
+                            config.app_search_cooldown_until = 0;
                             let app_results = app
                                 .get("results")
                                 .and_then(Value::as_array)
@@ -370,7 +417,10 @@ pub fn search_hongguo_aggregate_with<T: HttpTransport>(
                                 app_error = "App 搜索没有标题匹配".into();
                             }
                         }
-                        Err(error) => app_error = error,
+                        Err(error) => {
+                            config.app_search_cooldown_until = now + APP_SEARCH_COOLDOWN_MS;
+                            app_error = error;
+                        }
                     }
                 }
             }
@@ -476,16 +526,22 @@ pub fn search_hongguo_aggregate_with<T: HttpTransport>(
         }
         Err(error) => {
             // Website failed. Try App/new-release fallbacks.
-            let mut app_search_succeeded_empty = false;
-            if config.app_search_enabled
-                && config.app_search.is_some()
+            let is_web_network = is_web_network_failure(&error.message);
+            if error.kind == "timeout" || is_web_network {
+                config.web_search_cooldown_until = now + WEB_SEARCH_COOLDOWN_MS;
+            }
+            let app_already_tried = run_pre_app;
+            if config.app_search.is_some()
                 && page == 1
-                && config.fuzzy
+                && !app_already_tried
                 && error.kind != "input"
+                && now >= config.app_search_cooldown_until
+                && app_deadline - now >= 1000
             {
                 if let Some(app_search) = config.app_search.as_mut() {
                     match app_search(keyword, app_deadline) {
                         Ok(app) => {
+                            config.app_search_cooldown_until = 0;
                             let results = app
                                 .get("results")
                                 .and_then(Value::as_array)
@@ -511,18 +567,21 @@ pub fn search_hongguo_aggregate_with<T: HttpTransport>(
                             app_error = "App 搜索没有返回结果".into();
                         }
                         Err(err) => {
+                            config.app_search_cooldown_until = now + APP_SEARCH_COOLDOWN_MS;
                             app_error = if err.is_empty() {
                                 "App 搜索不可用".into()
                             } else {
                                 err
-                            }
+                            };
                         }
                     }
                 }
             }
+            let app_fallback_clean =
+                is_web_network && (app_pre_results.is_some() || app_search_succeeded_empty);
             if page == 1 && config.fuzzy && search_query.chars().count() >= 2 {
                 if let Some(new_releases) = config.new_releases.as_mut() {
-                    match new_releases(keyword) {
+                    let (results, partial, issue) = match new_releases(keyword) {
                         Ok(detailed) => {
                             let results = detailed
                                 .get("results")
@@ -530,35 +589,83 @@ pub fn search_hongguo_aggregate_with<T: HttpTransport>(
                                 .cloned()
                                 .unwrap_or_default();
                             let partial = detailed.get("partial") == Some(&Value::Bool(true));
-                            let issue = if partial {
-                                "App 上新目录只读取到部分分类"
-                            } else {
-                                ""
-                            };
-                            if !results.is_empty() {
-                                let extra_err = if issue.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("；App 上新补搜未完成：{issue}")
-                                };
-                                return json!({
-                                    "success": true, "results": results, "pageTitle": "", "via": "app-new", "channel": "app-new",
-                                    "page": 1, "total": results.len(), "totalPages": 0, "hasMore": false, "nextPage": null, "cursor": null,
-                                    "partial": true,
-                                    "error": format!("官网搜索未完成：{}；已显示 App 上新补搜结果{extra_err}", error.message),
-                                    "meta": {"total": results.len(), "page": 1, "totalPages": 0, "hasMore": false, "relaxed": false,
-                                        "newRelease": results.len(), "newReleaseChecked": true, "newReleasePartial": partial},
-                                    "apiError": error.message, "appError": app_error,
-                                });
+                            let mut issue = detailed
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            if issue.is_empty() && partial {
+                                issue = "App 上新目录只读取到部分分类".into();
                             }
+                            (results, partial, issue)
                         }
-                        Err(err) => {
-                            let _ = err;
+                        Err(err) => (
+                            Vec::new(),
+                            false,
+                            if err.is_empty() {
+                                "App 上新补搜失败".into()
+                            } else {
+                                err
+                            },
+                        ),
+                    };
+                    if !results.is_empty() {
+                        if app_fallback_clean {
+                            let meta = json!({"total": results.len(), "page": 1, "totalPages": 0, "hasMore": false, "relaxed": false,
+                                "newRelease": results.len(), "newReleaseChecked": true, "newReleasePartial": partial});
+                            let mut out = json!({
+                                "success": true, "results": results, "pageTitle": "", "via": "app-new", "channel": "app-new",
+                                "page": 1, "total": results.len(), "totalPages": 0, "hasMore": false, "nextPage": null, "cursor": null,
+                                "meta": meta, "apiError": error.message, "appError": app_error,
+                            });
+                            if !issue.is_empty() {
+                                out["partial"] = json!(true);
+                                out["error"] = json!(format!("App 上新补搜未完成：{issue}"));
+                                out["meta"]["newReleaseError"] = json!(issue);
+                            }
+                            return out;
                         }
+                        let extra_err = if issue.is_empty() {
+                            String::new()
+                        } else {
+                            format!("；App 上新补搜未完成：{issue}")
+                        };
+                        let mut meta = json!({"total": results.len(), "page": 1, "totalPages": 0, "hasMore": false, "relaxed": false,
+                            "newRelease": results.len(), "newReleaseChecked": true, "newReleasePartial": partial});
+                        if !issue.is_empty() {
+                            meta["newReleaseError"] = json!(issue);
+                        }
+                        return json!({
+                            "success": true, "results": results, "pageTitle": "", "via": "app-new", "channel": "app-new",
+                            "page": 1, "total": results.len(), "totalPages": 0, "hasMore": false, "nextPage": null, "cursor": null,
+                            "partial": true,
+                            "error": format!("官网搜索未完成：{}；已显示 App 上新补搜结果{extra_err}", error.message),
+                            "meta": meta,
+                            "apiError": error.message, "appError": app_error,
+                        });
+                    }
+                    if !issue.is_empty() && !app_fallback_clean {
+                        let mut meta = json!({"total": 0, "page": 1, "totalPages": 0, "hasMore": false, "relaxed": false,
+                            "newRelease": 0, "newReleaseChecked": true, "newReleasePartial": partial});
+                        meta["newReleaseError"] = json!(issue);
+                        return json!({
+                            "success": false, "results": [], "via": "app-new", "channel": "app-new",
+                            "page": 1, "partial": true,
+                            "error": format!("官网搜索未完成：{}；App 上新补搜未完成：{issue}", error.message),
+                            "meta": meta,
+                            "apiError": error.message, "appError": app_error,
+                        });
                     }
                 }
             }
-            if app_search_succeeded_empty && is_web_network_failure(&error.message) {
+            if let Some(pre) = app_pre_results {
+                if is_web_network {
+                    let mut out = pre;
+                    out["apiError"] = json!(error.message);
+                    return out;
+                }
+            }
+            if app_search_succeeded_empty && is_web_network {
                 return json!({
                     "success": true, "results": [], "via": "app", "channel": "app",
                     "page": 1, "total": 0, "totalPages": 0, "total_pages": 0,
@@ -624,7 +731,8 @@ pub fn search_at_source_page_with<T: HttpTransport>(
         match source {
             "hema" => hema_search_with(transport, keyword, page, deadline_ms),
             "xifan" => xifan_search_with(transport, keyword, page, deadline_ms),
-            "reelshort" => reelshort_search_with(transport, keyword, page, deadline_ms),
+            // ReelShort 官网页面/搜索请求不走 Fake-IP 媒体守卫，使用普通可代理传输。
+            "reelshort" => reelshort_search_with(&SystemTransport, keyword, page, deadline_ms),
             "dramabox" => dramabox_search_with(transport, keyword, page, deadline_ms),
             "hongguo" | "" => search_hongguo_aggregate_with(
                 transport,
@@ -882,5 +990,166 @@ mod tests {
         );
         assert_eq!(failed["success"], false);
         assert!(failed["error"].as_str().unwrap().contains("503"));
+    }
+
+    #[test]
+    fn web_search_cooldown_prefers_app_and_skips_web_transport() {
+        let now = now_ms();
+        let mock = Mock::new(vec![(200, json!({"searchList": []}).to_string())]);
+        let mut config = HongguoSearchConfig {
+            fuzzy: true,
+            app_search_enabled: false,
+            app_search: Some(Box::new(|keyword, _| {
+                Ok(json!({
+                    "success": true,
+                    "channel": "app",
+                    "results": [{"series_id": "8000002", "series_title": keyword}],
+                    "hasMore": false,
+                }))
+            })),
+            web_search_cooldown_until: now + 60_000,
+            ..HongguoSearchConfig::default()
+        };
+        let result = search_hongguo_aggregate_with(
+            &mock,
+            "冷却搜索",
+            1,
+            Some(now + 10_000),
+            &mut config,
+            now,
+        );
+        assert_eq!(result["success"], true);
+        assert_eq!(result["via"], "app");
+        assert_eq!(result["results"][0]["series_id"], "8000002");
+        assert!(mock.urls.lock().unwrap().is_empty());
+
+        // App search returning empty during web cooldown still skips the web request and
+        // returns a clean empty App result.
+        let mut config_empty = HongguoSearchConfig {
+            fuzzy: true,
+            app_search_enabled: true,
+            app_search: Some(Box::new(|_, _| {
+                Ok(json!({"success": true, "channel": "app", "results": [], "hasMore": false}))
+            })),
+            web_search_cooldown_until: now + 60_000,
+            ..HongguoSearchConfig::default()
+        };
+        let result = search_hongguo_aggregate_with(
+            &mock,
+            "冷却空结果",
+            1,
+            Some(now + 10_000),
+            &mut config_empty,
+            now,
+        );
+        assert_eq!(result["success"], true);
+        assert_eq!(result["results"], json!([]));
+        assert_eq!(result["via"], "app");
+        assert_eq!(result["channel"], "app");
+        assert_eq!(result["total"], 0);
+        assert!(mock.urls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn app_pre_results_recover_web_network_failure_and_set_cooldown() {
+        let now = now_ms();
+        let mock = FailingMock {
+            error: "ERR_TIMED_OUT".into(),
+        };
+        let mut config = HongguoSearchConfig {
+            fuzzy: true,
+            app_search_enabled: true,
+            app_search_before_web: true,
+            app_search: Some(Box::new(|_, _| {
+                Ok(json!({
+                    "success": true,
+                    "channel": "app",
+                    "results": [{"series_id": "8000003", "series_title": "相关剧"}],
+                    "hasMore": true,
+                }))
+            })),
+            ..HongguoSearchConfig::default()
+        };
+        let result = search_hongguo_aggregate_with(
+            &mock,
+            "完全不匹配",
+            1,
+            Some(now + 10_000),
+            &mut config,
+            now,
+        );
+        assert_eq!(result["success"], true);
+        assert_eq!(result["via"], "app");
+        assert_eq!(result["results"][0]["series_id"], "8000003");
+        assert!(result.get("error").is_none());
+        assert!(result["apiError"].as_str().unwrap().contains("搜索"));
+        assert!(config.web_search_cooldown_until >= now + WEB_SEARCH_COOLDOWN_MS);
+    }
+
+    #[test]
+    fn clean_app_new_fallback_avoids_noisy_web_failure() {
+        let now = now_ms();
+        let mock = FailingMock {
+            error: "ERR_CONNECTION_RESET".into(),
+        };
+        let mut config = HongguoSearchConfig {
+            fuzzy: true,
+            app_search_enabled: true,
+            app_search: Some(Box::new(|_, _| {
+                Ok(json!({"success": true, "channel": "app", "results": [], "hasMore": false}))
+            })),
+            new_releases: Some(Box::new(|_| {
+                Ok(json!({
+                    "results": [{"series_id": "8000004", "series_title": "当天新剧"}],
+                    "partial": false
+                }))
+            })),
+            ..HongguoSearchConfig::default()
+        };
+        let result = search_hongguo_aggregate_with(
+            &mock,
+            "当天新剧",
+            1,
+            Some(now + 10_000),
+            &mut config,
+            now,
+        );
+        assert_eq!(result["success"], true);
+        assert_eq!(result["via"], "app-new");
+        assert_eq!(result["channel"], "app-new");
+        assert_eq!(result["results"][0]["series_id"], "8000004");
+        assert!(result.get("error").is_none());
+        assert!(result.get("partial").is_none());
+        assert!(result["apiError"]
+            .as_str()
+            .unwrap()
+            .contains("ERR_CONNECTION_RESET"));
+
+        // Partial app-new with zero results falls through to the clean empty App result.
+        let mut config_partial = HongguoSearchConfig {
+            fuzzy: true,
+            app_search_enabled: true,
+            app_search: Some(Box::new(|_, _| {
+                Ok(json!({"success": true, "channel": "app", "results": [], "hasMore": false}))
+            })),
+            new_releases: Some(Box::new(|_| Ok(json!({"results": [], "partial": true})))),
+            ..HongguoSearchConfig::default()
+        };
+        let result = search_hongguo_aggregate_with(
+            &mock,
+            "当天新剧",
+            1,
+            Some(now + 10_000),
+            &mut config_partial,
+            now,
+        );
+        assert_eq!(result["success"], true);
+        assert_eq!(result["via"], "app");
+        assert_eq!(result["results"], json!([]));
+        assert!(result.get("error").is_none());
+        assert!(result["apiError"]
+            .as_str()
+            .unwrap()
+            .contains("ERR_CONNECTION_RESET"));
     }
 }

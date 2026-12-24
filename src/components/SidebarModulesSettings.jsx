@@ -59,7 +59,7 @@ export default function SidebarModulesSettings({ pureWatchMode = false }) {
                 disabled={lockedByPure}
                 onChange={() => !lockedByPure && handleToggle(item.id)}
               />
-              <span className="sidebar-module-name">{t(item.label)}</span>
+              <span className="sidebar-module-name" title={t(item.label)}>{t(item.label)}</span>
               <span className="sidebar-module-state">{t(lockedByPure ? '纯刷剧隐藏' : visible ? '显示' : '隐藏')}</span>
             </label>
           );

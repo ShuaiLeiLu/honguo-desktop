@@ -504,6 +504,7 @@ fn demo_tasks() -> Vec<Value> {
                 "sourceRetries": if *status == "retrying" { 1 } else { 0 },
                 "sourceRetryLimit": 3,
                 "retryAt": if *status == "retrying" { now + 30_000 } else { 0 },
+                "hasDanmaku": *status == "completed",
                 "export": {"danmaku": false, "comments": false, "reviews": false}
             });
             if let Some(error) = err {
@@ -808,7 +809,7 @@ impl DemoState {
             "defaultDisabled": [],
         });
         let update = json!({
-            "currentVersion": "10.2.4",
+            "currentVersion": "10.2.7",
             "downloadPageUrl": hg_core::update::DOWNLOAD_PAGE_URL,
             "hasUpdate": false,
             "version": "",
@@ -1505,7 +1506,7 @@ impl Backend for DemoBackend {
     fn app_info(&self) -> Value {
         let state = self.state();
         json!({
-            "version": "10.2.4",
+            "version": "10.2.7",
             "appName": "红果短剧",
             "brand": "红果短剧",
             "preview": false,
@@ -2600,6 +2601,14 @@ impl Backend for DemoBackend {
         let mut state = self.state();
         state.merge_tick += 1;
         let root = jstr(&state.settings, "root");
+        let danmaku_counts: HashMap<String, i64> = state
+            .tasks
+            .iter()
+            .filter(|t| jstr(t, "status") == "completed" && jbool(t, "hasDanmaku", false))
+            .fold(HashMap::new(), |mut acc, t| {
+                *acc.entry(jstr(t, "series_id")).or_insert(0) += 1;
+                acc
+            });
         for task in state.merge_tasks.iter_mut() {
             if jstr(task, "status") == "running" {
                 let progress = ji64(task, "progress", 0) + 20;
@@ -2612,8 +2621,26 @@ impl Backend for DemoBackend {
                     task["elapsedSeconds"] = json!(ji64(task, "elapsedSeconds", 0) + 15);
                     let title = jstr(task, "seriesTitle");
                     task["outputName"] = json!(format!("{}_全集.mp4", title));
-                    task["output"] =
-                        json!(format!("{}/红果短剧/{}/{}_全集.mp4", root, title, title));
+                    let output = format!("{}/红果短剧/{}/{}_全集.mp4", root, title, title);
+                    task["output"] = json!(output);
+                    let options = task.get("options").cloned().unwrap_or_else(|| json!({}));
+                    if jbool(&options, "mergeDanmaku", false) {
+                        let sid = jstr(task, "seriesId");
+                        let matched = danmaku_counts.get(&sid).copied().unwrap_or(0);
+                        let merged_count = matched * 24;
+                        task["danmakuMergedCount"] = json!(merged_count);
+                        task["danmakuMatchedEpisodes"] = json!(matched);
+                        task["danmakuOutput"] = json!(if merged_count > 0 {
+                            hg_core::offline_extras::sidecar_paths_for(&output).danmaku_path
+                        } else {
+                            String::new()
+                        });
+                        task["danmakuWarning"] = json!(if merged_count > 0 {
+                            ""
+                        } else {
+                            "所选分集暂无可合并的本地弹幕"
+                        });
+                    }
                 } else {
                     task["elapsedSeconds"] = json!(ji64(task, "elapsedSeconds", 0) + 1);
                 }
@@ -2626,6 +2653,103 @@ impl Backend for DemoBackend {
         let mut state = self.state();
         state.log(format!("merge.{op}"));
         match op {
+            "inspect" => {
+                let sid = arg_first_str(args, "seriesId", "series_id")
+                    .trim()
+                    .to_string();
+                if sid.is_empty() {
+                    return json!({"success": false, "error": "请选择要合并的短剧"});
+                }
+                let entry = state
+                    .registry
+                    .iter()
+                    .find(|s| jstr(s, "series_id") == sid)
+                    .cloned();
+                let series_title = entry
+                    .as_ref()
+                    .map(|s| jstr(s, "series_title"))
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        state
+                            .tasks
+                            .iter()
+                            .find(|t| jstr(t, "series_id") == sid)
+                            .map(|t| jstr(t, "series_title"))
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| "未命名短剧".into());
+                let expected_total = entry
+                    .as_ref()
+                    .map(|s| ji64(s, "total", 0).max(jarr(s, "episodes").len() as i64))
+                    .unwrap_or(0);
+                let pending_statuses =
+                    ["downloading", "queued", "pending", "transcoding", "paused"];
+                let pending_count = state
+                    .tasks
+                    .iter()
+                    .filter(|t| {
+                        jstr(t, "series_id") == sid
+                            && pending_statuses.contains(&jstr(t, "status").as_str())
+                    })
+                    .count();
+                let mut by_index: HashMap<i64, (i64, String, bool)> = HashMap::new();
+                for task in state
+                    .tasks
+                    .iter()
+                    .filter(|t| jstr(t, "series_id") == sid && jstr(t, "status") == "completed")
+                {
+                    let index = ji64(task, "vid_index", 0);
+                    if index <= 0 {
+                        continue;
+                    }
+                    let path = {
+                        let save_path = jstr(task, "savePath");
+                        if save_path.is_empty() {
+                            jstr(task, "file")
+                        } else {
+                            save_path
+                        }
+                    };
+                    let created = ji64(task, "created_at", 0);
+                    let has_danmaku = jbool(task, "hasDanmaku", false);
+                    let replace = by_index
+                        .get(&index)
+                        .map(|prev| created > prev.0)
+                        .unwrap_or(true);
+                    if replace {
+                        by_index.insert(index, (created, path, has_danmaku));
+                    }
+                }
+                let mut ordered_indices: Vec<i64> = by_index.keys().copied().collect();
+                ordered_indices.sort_unstable();
+                let ordered: Vec<hg_core::offline_extras::MergeEpisodeEntry> = ordered_indices
+                    .iter()
+                    .map(|index| hg_core::offline_extras::MergeEpisodeEntry {
+                        vid_index: *index,
+                        path: by_index[index].1.clone(),
+                    })
+                    .collect();
+                let danmaku_count = ordered_indices
+                    .iter()
+                    .filter(|index| by_index[*index].2)
+                    .count();
+                let coverage = hg_core::offline_extras::summarize_merge_coverage(
+                    &ordered,
+                    expected_total,
+                    pending_count,
+                );
+                json!({
+                    "success": true,
+                    "seriesId": sid,
+                    "seriesTitle": series_title,
+                    "downloadedCount": coverage.downloaded_count,
+                    "expectedTotal": coverage.expected_total,
+                    "missingEpisodes": coverage.missing_episodes,
+                    "missingSummary": coverage.missing_summary,
+                    "pendingCount": coverage.pending_count,
+                    "danmakuCount": danmaku_count,
+                })
+            }
             "start" => {
                 let sid = jstr(args, "series_id");
                 let title = Self::find_series_in(&state.registry, &sid)
@@ -3660,16 +3784,16 @@ impl Backend for DemoBackend {
                     obj.insert("checking".into(), json!(false));
                     obj.insert("checked".into(), json!(true));
                     obj.insert("hasUpdate".into(), json!(true));
-                    obj.insert("version".into(), json!("10.2.4"));
+                    obj.insert("version".into(), json!("10.2.7"));
                     obj.insert(
                         "url".into(),
-                        json!("https://github.com/ShuaiLeiLu/honguo-desktop/releases/tag/v10.2.4"),
+                        json!("https://github.com/ShuaiLeiLu/honguo-desktop/releases/tag/v10.2.7"),
                     );
                     obj.insert("error".into(), json!(""));
                     obj.insert("supported".into(), json!(false));
                     obj.insert(
                         "message".into(),
-                        json!("发现新版本 v10.2.4（演示后端）。下载与安装由发布页完成。"),
+                        json!("发现新版本 v10.2.7（演示后端）。下载与安装由发布页完成。"),
                     );
                 }
                 state.log("update.check");
@@ -4744,7 +4868,7 @@ mod tests {
     fn demo_cloud_history_delete_and_update_download_page() {
         let mut backend = DemoBackend::new();
         let status = backend.update_action("status", &json!({}));
-        assert_eq!(status["currentVersion"], "10.2.4");
+        assert_eq!(status["currentVersion"], "10.2.7");
         assert_eq!(
             status["downloadPageUrl"],
             hg_core::update::DOWNLOAD_PAGE_URL
@@ -4889,7 +5013,7 @@ mod tests {
     #[test]
     fn demo_download_encoder_diagnostics_and_group_actions() {
         let mut backend = DemoBackend::new();
-        assert_eq!(backend.app_info()["version"], "10.2.4");
+        assert_eq!(backend.app_info()["version"], "10.2.7");
         assert_eq!(backend.settings()["download_encoder"], "auto");
         let saved = backend
             .save_settings(&json!({
@@ -5170,5 +5294,64 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn demo_merge_inspect_reports_coverage_and_danmaku() {
+        let mut backend = DemoBackend::new();
+        let coverage =
+            backend.merge_action("inspect", &json!({"series_id": "7400000000000000001"}));
+        assert_eq!(coverage["success"], true, "{coverage}");
+        assert_eq!(coverage["seriesId"], "7400000000000000001");
+        assert_eq!(coverage["seriesTitle"], "春日来信");
+        assert_eq!(coverage["downloadedCount"], 4);
+        assert_eq!(coverage["expectedTotal"], 40);
+        let missing = coverage["missingEpisodes"].as_array().unwrap();
+        assert_eq!(missing.len(), 36);
+        assert_eq!(missing[0], 5);
+        assert_eq!(missing[35], 40);
+        assert_eq!(coverage["missingSummary"], "第 5–40 集");
+        assert_eq!(coverage["pendingCount"], 3);
+        assert_eq!(coverage["danmakuCount"], 4);
+
+        let camel = backend.merge_action("inspect", &json!({"seriesId": "7400000000000000004"}));
+        assert_eq!(camel["success"], true, "{camel}");
+        assert_eq!(camel["seriesTitle"], "长夜微光");
+        assert_eq!(camel["downloadedCount"], 2);
+        assert_eq!(camel["pendingCount"], 2);
+        assert_eq!(camel["danmakuCount"], 2);
+
+        let empty = backend.merge_action("inspect", &json!({}));
+        assert_eq!(empty["success"], false);
+        assert_eq!(empty["error"], "请选择要合并的短剧");
+    }
+
+    #[test]
+    fn demo_merge_with_merge_danmaku_records_counts() {
+        let mut backend = DemoBackend::new();
+        let started = backend.merge_action(
+            "start",
+            &json!({
+                "series_id": "7400000000000000001",
+                "series_title": "春日来信",
+                "options": {"mergeDanmaku": true}
+            }),
+        );
+        assert_eq!(started["success"], true, "{started}");
+        let id = jstr(&started, "id");
+        for _ in 0..5 {
+            backend.merge_tasks();
+        }
+        let tasks = backend.merge_tasks();
+        let task = tasks
+            .iter()
+            .find(|t| jstr(t, "id") == id)
+            .cloned()
+            .unwrap_or(Value::Null);
+        assert_eq!(task["status"], "completed", "{task}");
+        assert_eq!(task["danmakuMergedCount"], 96);
+        assert_eq!(task["danmakuMatchedEpisodes"], 4);
+        assert!(jstr(&task, "danmakuOutput").ends_with(".danmaku.json"));
+        assert_eq!(task["danmakuWarning"], "");
     }
 }

@@ -20,7 +20,21 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
+pub const REGISTER_PATH: &str = "/service/2/device_register/?tt_data=a&cronet_version=8d40f833_2026-03-03&ttnet_version=4.2.243.31-douyin&use_store_region_cookie=1";
+pub const REGISTER_HOSTS: [&str; 5] = [
+    "log5-applog-lf.fqnovel.com",
+    "log5-applog-lq.fqnovel.com",
+    "log5-applog-hl.fqnovel.com",
+    "log3-applog-lf.fqnovel.com",
+    "log.snssdk.com",
+];
 pub const REGISTER_URL: &str = "https://log5-applog-lf.fqnovel.com/service/2/device_register/?tt_data=a&cronet_version=8d40f833_2026-03-03&ttnet_version=4.2.243.31-douyin&use_store_region_cookie=1";
+pub const REGISTER_REQUEST_DEADLINE_MS: i64 = 8_000;
+pub const REGISTER_HOST_BUDGET_MS: i64 = 2_500;
+
+static REGISTER_HOST_CURSOR: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static REGISTER_HOST_TEST_LOCK: Mutex<()> = Mutex::new(());
 pub const VIDEO_API: &str =
     "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/v1/";
 pub const VIDEO_DETAIL_API: &str =
@@ -510,6 +524,117 @@ pub fn reset_device_profile_cursor() {
     DEVICE_PROFILE_CURSOR.store(0, Ordering::Relaxed);
 }
 
+pub fn reset_register_host_cursor() {
+    REGISTER_HOST_CURSOR.store(0, Ordering::SeqCst);
+}
+
+pub fn register_host_cursor() -> usize {
+    REGISTER_HOST_CURSOR.load(Ordering::SeqCst)
+}
+
+pub fn register_host_url(index: usize) -> String {
+    format!(
+        "https://{}{}",
+        REGISTER_HOSTS[index % REGISTER_HOSTS.len()],
+        REGISTER_PATH
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisterHostError {
+    pub code: Option<String>,
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl RegisterHostError {
+    pub fn is_retryable(&self) -> bool {
+        if matches!(self.code.as_deref(), Some("ERR_CANCELED") | Some("ABORTED")) {
+            return false;
+        }
+        if matches!(
+            self.code.as_deref(),
+            Some("ECONNABORTED") | Some("ETIMEDOUT")
+        ) {
+            return true;
+        }
+        if let Some(status) = self.status {
+            if status == 403 || (500..=599).contains(&status) {
+                return true;
+            }
+            if (400..=499).contains(&status) {
+                return false;
+            }
+        }
+        let lower = self.message.to_ascii_lowercase();
+        if lower.contains("timed out") || lower.contains("timeout") || self.message.contains("超时")
+        {
+            return true;
+        }
+        matches!(
+            self.code.as_deref(),
+            Some("ENOTFOUND")
+                | Some("EAI_AGAIN")
+                | Some("ECONNRESET")
+                | Some("ECONNREFUSED")
+                | Some("EHOSTUNREACH")
+                | Some("ENETUNREACH")
+                | Some("EPIPE")
+                | Some("ERR_NETWORK")
+        )
+    }
+}
+
+/// Iterate anonymous device-registration host candidates starting at the sticky
+/// cursor within one 8 second overall deadline and a 2.5 second per-host
+/// budget (remaining budget on the final host). Timeout, HTTP 403/5xx and
+/// network failures fail over to the next host; a successful host becomes the
+/// sticky cursor.
+pub fn register_with_host_failover<T, N, F>(now: N, mut attempt: F) -> Result<T, RegisterHostError>
+where
+    N: Fn() -> i64,
+    F: FnMut(usize, &str, i64) -> Result<T, RegisterHostError>,
+{
+    let request_deadline = now() + REGISTER_REQUEST_DEADLINE_MS;
+    let mut last_error: Option<RegisterHostError> = None;
+    for offset in 0..REGISTER_HOSTS.len() {
+        let remaining = request_deadline - now();
+        if remaining <= 0 {
+            return Err(RegisterHostError {
+                code: Some("ETIMEDOUT".into()),
+                status: None,
+                message: "Host registration timed out".into(),
+            });
+        }
+        let host_index =
+            (REGISTER_HOST_CURSOR.load(Ordering::SeqCst) + offset) % REGISTER_HOSTS.len();
+        let host_budget_ms = if offset + 1 < REGISTER_HOSTS.len() {
+            remaining.min(REGISTER_HOST_BUDGET_MS)
+        } else {
+            remaining
+        };
+        let url = register_host_url(host_index);
+        match attempt(host_index, &url, host_budget_ms) {
+            Ok(value) => {
+                REGISTER_HOST_CURSOR.store(host_index, Ordering::SeqCst);
+                return Ok(value);
+            }
+            Err(error) => {
+                let retryable = error.is_retryable();
+                last_error = Some(error);
+                if offset + 1 >= REGISTER_HOSTS.len() || !retryable {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| RegisterHostError {
+        code: Some("TIMEOUT".into()),
+        status: None,
+        message: "Host registration timed out".into(),
+    }))
+}
+
 pub fn device_profile_by_id(profile_id: &str) -> Option<&'static DeviceProfile> {
     DEVICE_PROFILES.iter().find(|p| p.id == profile_id)
 }
@@ -561,6 +686,7 @@ impl AppSourceRuntime {
 
     pub fn reset_playback_state(&mut self) {
         self.playback.reset();
+        reset_register_host_cursor();
     }
 
     pub fn playback_state(&self) -> Value {
@@ -5976,6 +6102,9 @@ mod legacy_signing_tests {
 
     #[test]
     fn reset_playback_state_clears_all_limited_runtime_fields() {
+        let _guard = REGISTER_HOST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         {
             let mut runtime = global_app_source_runtime()
                 .lock()
@@ -6027,5 +6156,104 @@ mod legacy_signing_tests {
         assert!(request.url.starts_with(
             "https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/read_history/update/v1/?"
         ));
+    }
+
+    #[test]
+    fn register_hosts_fail_over_and_keep_sticky_cursor() {
+        let _guard = REGISTER_HOST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        reset_register_host_cursor();
+        assert_eq!(register_host_cursor(), 0);
+        assert_eq!(REGISTER_URL, register_host_url(0));
+
+        let mut attempts: Vec<(usize, String, i64)> = Vec::new();
+        let failed: Result<(), RegisterHostError> = register_with_host_failover(
+            || 1_700_000_000_000,
+            |index, url, budget| {
+                attempts.push((index, url.to_string(), budget));
+                Err(RegisterHostError {
+                    code: None,
+                    status: Some(503),
+                    message: "service unavailable".into(),
+                })
+            },
+        );
+        assert!(failed.is_err());
+        assert_eq!(attempts.len(), REGISTER_HOSTS.len());
+        assert_eq!(attempts[0].0, 0);
+        assert!(attempts[0]
+            .1
+            .starts_with("https://log5-applog-lf.fqnovel.com/"));
+        assert_eq!(attempts[1].0, 1);
+        assert!(attempts[1]
+            .1
+            .starts_with("https://log5-applog-lq.fqnovel.com/"));
+        assert_eq!(attempts[0].2, REGISTER_HOST_BUDGET_MS);
+        assert_eq!(attempts[1].2, REGISTER_HOST_BUDGET_MS);
+        assert_eq!(attempts[4].2, REGISTER_REQUEST_DEADLINE_MS);
+
+        reset_register_host_cursor();
+        let mut first_round = Vec::new();
+        let value = register_with_host_failover(
+            || 1_700_000_000_000,
+            |index, _url, _budget| {
+                first_round.push(index);
+                if index == 0 {
+                    Err(RegisterHostError {
+                        code: Some("ETIMEDOUT".into()),
+                        status: None,
+                        message: "timed out".into(),
+                    })
+                } else {
+                    Ok("registered")
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(value, "registered");
+        assert_eq!(first_round, vec![0, 1]);
+        assert_eq!(register_host_cursor(), 1);
+
+        // Cursor is sticky: the next registration starts from the last good host.
+        let mut second_round = Vec::new();
+        let value = register_with_host_failover(
+            || 1_700_000_000_000,
+            |index, _url, _budget| {
+                second_round.push(index);
+                Ok("registered")
+            },
+        )
+        .unwrap();
+        assert_eq!(value, "registered");
+        assert_eq!(second_round, vec![1]);
+
+        // A non-retryable HTTP 403 still fails over; a 400 stops immediately.
+        reset_register_host_cursor();
+        let mut forbidden = Vec::new();
+        let _: Result<(), RegisterHostError> = register_with_host_failover(
+            || 1_700_000_000_000,
+            |index, _url, _budget| {
+                forbidden.push(index);
+                Err(if index == 0 {
+                    RegisterHostError {
+                        code: None,
+                        status: Some(403),
+                        message: "forbidden".into(),
+                    }
+                } else {
+                    RegisterHostError {
+                        code: None,
+                        status: Some(400),
+                        message: "bad request".into(),
+                    }
+                })
+            },
+        );
+        assert_eq!(forbidden, vec![0, 1]);
+
+        reset_playback_state();
+        assert_eq!(register_host_cursor(), 0);
+        reset_register_host_cursor();
     }
 }

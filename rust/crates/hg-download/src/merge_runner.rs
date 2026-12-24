@@ -865,6 +865,19 @@ pub fn run_merge(
                 list
             };
         let plan = build_merge_plan(&infos, compatible)?;
+        if let Some(obj) = task.as_object_mut() {
+            obj.insert(
+                "episodeDurations".into(),
+                json!(infos
+                    .iter()
+                    .map(|info| info
+                        .get("duration")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0)
+                        .max(0.0))
+                    .collect::<Vec<f64>>()),
+            );
+        }
         let total_duration = plan["totalDuration"].as_f64().unwrap_or(0.0);
         let normalize = plan["videoMode"] == "encode"
             || plan["audioMode"] == "encode"
@@ -1502,6 +1515,7 @@ mod tests {
         assert_eq!(task["progress"], json!(100));
         assert_eq!(task["done"], json!(2));
         assert_eq!(task["totalDuration"], json!(120.0));
+        assert_eq!(task["episodeDurations"], json!([60.0, 60.0]));
         assert_eq!(task["outputBytes"], json!(19));
         assert_eq!(task["stage"], json!("completed"));
         assert!(task.get("cleanupWarning").is_none());
@@ -1563,6 +1577,64 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, "已取消");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_merge_records_probed_episode_durations_in_order() {
+        let dir = merge_temp_dir("durations");
+        let output = dir.join("merged.mp4");
+        let ordered: Vec<MergeEpisode> = [("1.mp4", 10.25), ("2.mp4", 20.5), ("3.mp4", 60.0)]
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _))| MergeEpisode {
+                path: dir.join(name).display().to_string(),
+                vid_index: i as i64 + 1,
+            })
+            .collect();
+        let mut task = json!({
+            "id": "merge-durations",
+            "output": output.display().to_string(),
+            "startTime": merge_now_ms(),
+            "totalBytes": 10_000_000,
+        });
+        let runner = MergeMockRunner {
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut probe = |_ffprobe: &str, file: &str| -> Option<Value> {
+            let duration = match Path::new(file).file_name().and_then(|n| n.to_str()) {
+                Some("1.mp4") => 10.25,
+                Some("2.mp4") => 20.5,
+                Some("3.mp4") => 60.0,
+                _ => return None,
+            };
+            let mut info = merge_fixture_info();
+            info["duration"] = json!(duration);
+            Some(info)
+        };
+        let mut pick = |_ffmpeg: &str| -> String { "libx264".into() };
+        let mut free = |_path: &Path| -> Option<(u64, u64)> { Some((u64::MAX / 1024, 1024)) };
+        let mut update = |_snapshot: &Value| {};
+        run_merge(
+            &mut task,
+            &ordered,
+            &dir,
+            "/usr/bin/ffmpeg",
+            "/usr/bin/ffprobe",
+            &mut probe,
+            None,
+            &mut pick,
+            false,
+            &runner,
+            Arc::new(AtomicBool::new(false)),
+            &mut update,
+            Some(&mut free),
+            None,
+        )
+        .unwrap();
+        assert_eq!(task["status"], json!("completed"));
+        assert_eq!(task["totalDuration"], json!(90.75));
+        assert_eq!(task["episodeDurations"], json!([10.25, 20.5, 60.0]));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -1,10 +1,23 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "name": "红果短剧",
   "mode": "operate",
-  "colors": {"canvas": "#faf9f7", "sidebar": "#f0eeeb", "surface": "#ffffff", "text": "#252523", "secondary": "#686661", "accent": "#c8383d", "selection": "#fae9e7", "border": "#e4e1dc"},
-  "typography": {"family": "system-ui, PingFang SC, Microsoft YaHei, sans-serif", "heading": 28, "body": 13, "label": 12, "caption": 11},
+  "reference": "Apple HIG Layout (2026-09-09)",
+  "colors": {"canvas": "#faf9f7", "sidebar": "#f0eeeb", "surface": "#ffffff", "text": "#252523", "secondary": "#686661", "muted": "#77736c", "accent": "#c8383d", "accentHover": "#ae2b31", "selection": "#fae9e7", "success": "#33745c", "danger": "#ba3438", "warning": "#9a681e", "border": "#e4e1dc"},
+  "typography": {"family": "-apple-system, PingFang SC, Microsoft YaHei, sans-serif", "scale": [11, 12, 13, 15, 17, 22, 28], "caption": 11, "label": 12, "body": 13, "heading": 28},
   "spacing": [4, 8, 12, 16, 20, 24, 32],
-  "radii": {"control": 7, "poster": 12, "dialog": 16},
-  "layout": {"sidebar": 214, "toolbar": 48, "macControlsReserved": 58}
+  "radii": {"small": 6, "control": 9, "poster": 12, "panel": 14, "sheet": 16, "pill": 999},
+  "zIndex": {"content": 10, "stageOverlay": 60, "immersive": 80, "popover": 90, "toast": 999, "modal": 1000, "announcement": 1100, "playerConfirm": 1200},
+  "layout": {
+    "sidebar": 214, "sidebarCollapsed": 64, "sidebarCollapsedMac": 82,
+    "toolbar": 48, "macControlsReserved": 58, "dragStripOther": 24,
+    "window": {"default": [1680, 1040], "minLandscape": [640, 440], "minPortrait": [340, 480]},
+    "sizeClasses": {"regular": ">1060", "medium": "761-1060", "compact": "<=760"},
+    "containerBreakpoints": [480, 640],
+    "margins": {"regular": [34, 36, 48], "medium": [28, 26, 40], "compact": [24, 20, 24]},
+    "contentMaxWidth": {"default": 1180, "wide": 1360, "calendar": 1020, "settings": 840, "readable": 640},
+    "posterGrid": {"aspect": "3:4", "rowGap": 26, "columnGap": 20},
+    "uiZoom": [0.5, 2.0],
+    "toastAnchor": "top-right below toolbar"
+  }
 }

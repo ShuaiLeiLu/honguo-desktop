@@ -189,7 +189,19 @@ pub struct ImmersiveState {
     pub all_items: Vec<Value>,
     pub index: i64,
     pub hidden: Vec<String>,
+    /// Legacy persisted field loaded by `app.rs` from `IMMERSIVE_LOCK_KEY`.
     pub locked: bool,
+    /// Lock the current drama so wheel/keyboard and episode-end advance within
+    /// its episodes instead of switching dramas (`lockSeries` in ImmersiveFeed.jsx).
+    pub lock_series: bool,
+    /// Episode list resolved for the current drama.
+    pub episodes: Vec<Value>,
+    /// `sid:tab:channel` key the cached `episodes` belong to.
+    pub detail_key: String,
+    /// Current `vid_index` playing in the immersive feed (0 when unresolved).
+    pub episode_index: i64,
+    /// Identity (`series_id:episode_index`) whose natural end was handled.
+    pub completion_handled_key: String,
     pub show_comments: bool,
     pub drawer_tab: String,
     pub details_loading: bool,
@@ -233,6 +245,9 @@ impl std::fmt::Debug for ImmersiveState {
             .field("channel", &self.channel)
             .field("index", &self.index)
             .field("locked", &self.locked)
+            .field("lock_series", &self.lock_series)
+            .field("episode_index", &self.episode_index)
+            .field("detail_key", &self.detail_key)
             .field("stage", &self.stage)
             .field("drawer_tab", &self.drawer_tab)
             .field("show_comments", &self.show_comments)
@@ -262,6 +277,11 @@ impl Default for ImmersiveState {
             index: 0,
             hidden: Vec::new(),
             locked: false,
+            lock_series: false,
+            episodes: Vec::new(),
+            detail_key: String::new(),
+            episode_index: 0,
+            completion_handled_key: String::new(),
             show_comments: false,
             drawer_tab: "comments".into(),
             details_loading: false,
@@ -349,6 +369,238 @@ impl HgGuiApp {
         self.immersive.media_error.clear();
     }
 
+    fn reset_immersive_episode_state(&mut self) {
+        self.immersive.episodes.clear();
+        self.immersive.detail_key.clear();
+        self.immersive.episode_index = 0;
+        self.immersive.completion_handled_key.clear();
+    }
+
+    fn immersive_lock_series_enabled(&self) -> bool {
+        self.immersive.lock_series || self.immersive.locked
+    }
+
+    fn toggle_immersive_series_lock(&mut self) {
+        let next = !self.immersive_lock_series_enabled();
+        self.immersive.lock_series = next;
+        self.immersive.locked = next;
+        self.backend.kv_set(
+            crate::backend::IMMERSIVE_LOCK_KEY,
+            if next { Some("1") } else { None },
+        );
+        let message = translate(if next {
+            "已锁定本剧：滚轮和方向键切换上下集"
+        } else {
+            "已解锁：滚轮和方向键恢复切换短剧"
+        });
+        self.immersive.gesture_notice = message.clone();
+        self.toast(message);
+    }
+
+    fn immersive_episode_index_of(ep: &Value) -> i64 {
+        let idx = ji64(ep, "vid_index", 0);
+        if idx > 0 {
+            idx
+        } else {
+            ji64(ep, "index", 0)
+        }
+    }
+
+    fn immersive_playback_active(&self) -> bool {
+        self.immersive_stream.is_some()
+            || !self.immersive_url.is_empty()
+            || self.immersive.prepare_handle.is_some()
+            || self.immersive.episode_index > 0
+    }
+
+    fn immersive_current_sid(&self) -> String {
+        let idx = self.immersive.index.max(0) as usize;
+        let sid = self
+            .immersive
+            .items
+            .get(idx)
+            .map(|item| jstr(item, "series_id"))
+            .unwrap_or_default();
+        if !sid.is_empty() {
+            return sid;
+        }
+        let suffix = format!(":{}:{}", self.immersive.tab, self.immersive.channel);
+        self.immersive
+            .detail_key
+            .strip_suffix(&suffix)
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn immersive_select_initial_episode(&self, detail: &Value) -> i64 {
+        let resume = ji64(detail, "resume_index", 0);
+        if resume > 0 {
+            if let Some(ep) = self.immersive.episodes.iter().find(|ep| {
+                Self::immersive_episode_index_of(ep) == resume
+                    && !jbool(ep, "locked", false)
+                    && !jstr(ep, "vid").is_empty()
+            }) {
+                return Self::immersive_episode_index_of(ep);
+            }
+        }
+        self.immersive
+            .episodes
+            .iter()
+            .filter(|ep| !jbool(ep, "locked", false) && !jstr(ep, "vid").is_empty())
+            .map(Self::immersive_episode_index_of)
+            .find(|idx| *idx > 0)
+            .unwrap_or(0)
+    }
+
+    fn immersive_next_playable_episode(&self, current: i64) -> Option<i64> {
+        if let Some(pos) = self
+            .immersive
+            .episodes
+            .iter()
+            .position(|ep| Self::immersive_episode_index_of(ep) == current)
+        {
+            return self
+                .immersive
+                .episodes
+                .iter()
+                .skip(pos + 1)
+                .filter(|ep| !jbool(ep, "locked", false))
+                .map(Self::immersive_episode_index_of)
+                .find(|idx| *idx > 0);
+        }
+        if current <= 0 {
+            return self
+                .immersive
+                .episodes
+                .iter()
+                .filter(|ep| !jbool(ep, "locked", false))
+                .map(Self::immersive_episode_index_of)
+                .find(|idx| *idx > 0);
+        }
+        self.immersive
+            .episodes
+            .iter()
+            .filter(|ep| !jbool(ep, "locked", false))
+            .map(Self::immersive_episode_index_of)
+            .find(|idx| *idx > current)
+    }
+
+    fn immersive_prev_playable_episode(&self, current: i64) -> Option<i64> {
+        let pos = self
+            .immersive
+            .episodes
+            .iter()
+            .position(|ep| Self::immersive_episode_index_of(ep) == current)?;
+        self.immersive
+            .episodes
+            .iter()
+            .take(pos)
+            .rev()
+            .filter(|ep| !jbool(ep, "locked", false))
+            .map(Self::immersive_episode_index_of)
+            .find(|idx| *idx > 0)
+    }
+
+    fn immersive_switch_episode(&mut self, vid_index: i64) -> bool {
+        let Some(episode) = self
+            .immersive
+            .episodes
+            .iter()
+            .find(|ep| Self::immersive_episode_index_of(ep) == vid_index)
+            .cloned()
+        else {
+            return false;
+        };
+        if jbool(&episode, "locked", false) || jstr(&episode, "vid").is_empty() {
+            return false;
+        }
+        self.stop_immersive_playback();
+        self.immersive.episode_index = vid_index;
+        self.immersive.episode_label = translate(&format!("第 {vid_index} 集"));
+        self.immersive.completion_handled_key.clear();
+        self.immersive.paused = false;
+        self.immersive.media_error.clear();
+        true
+    }
+
+    fn immersive_step_episode(&mut self, delta: i64) -> bool {
+        let current = self.immersive.episode_index;
+        if current <= 0 {
+            return false;
+        }
+        let target = if delta < 0 {
+            self.immersive_prev_playable_episode(current)
+        } else {
+            self.immersive_next_playable_episode(current)
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        self.immersive_switch_episode(target)
+    }
+
+    /// Handle a natural episode end in the immersive feed, mirroring
+    /// `handleImmersiveEpisodeEnded` in `ImmersiveFeed.jsx` +
+    /// `handleEnded` in `Player.jsx` v10.2.6.
+    pub(crate) fn handle_immersive_episode_ended(&mut self) {
+        let sid = self.immersive_current_sid();
+        let episode_index = if self.immersive.episode_index > 0 {
+            self.immersive.episode_index
+        } else {
+            self.immersive
+                .episodes
+                .iter()
+                .filter(|ep| !jbool(ep, "locked", false))
+                .map(Self::immersive_episode_index_of)
+                .find(|idx| *idx > 0)
+                .unwrap_or(1)
+        };
+        let completion_key = format!("{sid}:{episode_index}");
+        if self.immersive.completion_handled_key == completion_key {
+            return;
+        }
+        self.immersive.completion_handled_key = completion_key;
+        let duration = self
+            .immersive
+            .duration
+            .max(self.immersive.position)
+            .max(0.0);
+        let _ = self.backend.record_playback(
+            &sid,
+            episode_index,
+            duration as f64,
+            duration as f64,
+            true,
+        );
+        if !self.immersive_lock_series_enabled() {
+            let len = self.immersive.items.len() as i64;
+            if len > 0 {
+                let next = step_feed_index(self.immersive.index, len, 1);
+                if next != self.immersive.index {
+                    self.immersive_step(1);
+                }
+            }
+            return;
+        }
+        if let Some(next) = self.immersive_next_playable_episode(episode_index) {
+            if self.immersive_switch_episode(next) {
+                return;
+            }
+        }
+        let has_locked = self
+            .immersive
+            .episodes
+            .iter()
+            .any(|ep| jbool(ep, "locked", false));
+        let message = translate(if has_locked {
+            "已播完可播放集数，其余集数需在来源平台解锁"
+        } else {
+            "已经是最后一集"
+        });
+        self.immersive.gesture_notice = message.clone();
+        self.toast(message);
+    }
+
     fn parse_play_headers(value: &Value) -> Vec<(String, String)> {
         let mut out = Vec::new();
         let items = value
@@ -406,30 +658,54 @@ impl HgGuiApp {
     }
 
     fn immersive_sync_playback(&mut self, ctx: &egui::Context, sid: &str) -> bool {
-        let key = format!("{sid}:{}:{}", self.immersive.tab, self.immersive.channel);
-        if self.immersive_key != key {
+        let drama_key = format!("{sid}:{}:{}", self.immersive.tab, self.immersive.channel);
+        if self.immersive.detail_key != drama_key {
             self.stop_immersive_playback();
-            self.immersive_key = key.clone();
+            self.reset_immersive_episode_state();
+            self.immersive.detail_key = drama_key;
             let detail = match self.backend.resolve_series(sid) {
                 Ok(v) => v,
                 Err(err) => {
                     self.immersive.media_error = translate(&err);
-                    self.immersive_key = key;
                     return false;
                 }
             };
             let episodes = jarr(&detail, "episodes");
-            let Some(first) = episodes.first() else {
+            if episodes.is_empty() {
                 self.immersive.media_error = translate("该剧暂无分集信息");
                 return false;
-            };
-            let vid = jstr(first, "vid");
+            }
+            self.immersive.episodes = episodes;
+            let chosen = self.immersive_select_initial_episode(&detail);
+            if chosen <= 0 {
+                self.immersive.media_error = translate("这部剧暂时没有可免费播放的分集，请换一部");
+                return false;
+            }
+            self.immersive.episode_index = chosen;
+        }
+        if self.immersive.episode_index <= 0 {
+            return false;
+        }
+        let play_key = format!(
+            "{sid}:{}:{}:{}",
+            self.immersive.tab, self.immersive.channel, self.immersive.episode_index
+        );
+        if self.immersive_key != play_key {
+            self.stop_immersive_playback();
+            self.immersive_key = play_key;
+            let episode_index = self.immersive.episode_index;
+            let vid = self
+                .immersive
+                .episodes
+                .iter()
+                .find(|ep| Self::immersive_episode_index_of(ep) == episode_index)
+                .map(|ep| jstr(ep, "vid"))
+                .unwrap_or_default();
             if vid.is_empty() {
                 self.immersive.media_error = translate("该剧分集缺少播放标识");
                 return false;
             }
-            self.immersive.episode_label =
-                translate(&format!("第 {} 集", ji64(first, "index", 1).max(1)));
+            self.immersive.episode_label = translate(&format!("第 {episode_index} 集"));
             let quality = jstr(&self.settings_value, "online_quality");
             let quality = if quality.is_empty() {
                 "auto".to_string()
@@ -455,6 +731,7 @@ impl HgGuiApp {
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
             self.immersive_url = url.clone();
+            self.immersive.completion_handled_key.clear();
             self.start_immersive_prepare(&url);
         }
         if self.immersive.paused {
@@ -1648,6 +1925,7 @@ impl HgGuiApp {
 
     fn reload_immersive(&mut self) {
         self.stop_immersive_playback();
+        self.reset_immersive_episode_state();
         self.reset_immersive_details();
         self.immersive.source = "hongguo".into();
         let category = match self.immersive.tab.as_str() {
@@ -1712,6 +1990,7 @@ impl HgGuiApp {
 
     fn immersive_step(&mut self, delta: i64) {
         self.stop_immersive_playback();
+        self.reset_immersive_episode_state();
         let len = self.immersive.items.len() as i64;
         if len <= 0 {
             return;
@@ -2263,6 +2542,7 @@ impl HgGuiApp {
         let mut hide_current = false;
         let mut random_jump = false;
         let mut step_delta: Option<i64> = None;
+        let mut episode_delta: Option<i64> = None;
         let mut open_drawer_tab: Option<&'static str> = None;
         let mut send_comment = false;
         let mut like_current = false;
@@ -2310,15 +2590,16 @@ impl HgGuiApp {
                 {
                     self.immersive.stage = !self.immersive.stage;
                 }
+                let lock_enabled = self.immersive_lock_series_enabled();
                 if chip(
                     ui,
                     p,
-                    if self.immersive.locked {
-                        "🔒 已锁定"
+                    if lock_enabled {
+                        "已锁定本剧"
                     } else {
-                        "🔓 手势锁定"
+                        "锁定本剧"
                     },
-                    self.immersive.locked,
+                    lock_enabled,
                 )
                 .clicked()
                 {
@@ -2364,20 +2645,8 @@ impl HgGuiApp {
             }
         });
         if toggle_lock {
-            self.immersive.locked = !self.immersive.locked;
-            self.backend.kv_set(
-                crate::backend::IMMERSIVE_LOCK_KEY,
-                if self.immersive.locked {
-                    Some("1")
-                } else {
-                    None
-                },
-            );
-            self.immersive.gesture_notice = if self.immersive.locked {
-                translate("手势导航已锁定")
-            } else {
-                translate("手势导航已解锁")
-            };
+            self.toggle_immersive_series_lock();
+            toggle_lock = false;
         }
         if search_enter || reload {
             self.reload_immersive();
@@ -2413,14 +2682,15 @@ impl HgGuiApp {
         let tags = jstr_list(&item, "tags");
         let total = ji64(&item, "total", ji64(&item, "episode_count", 0));
         let heat = jstr(&item, "heat");
-        let locked = self.immersive.locked;
+        let locked = self.immersive_lock_series_enabled();
+        let episode_nav = locked && self.immersive_playback_active();
         let stage = self.immersive.stage;
         let mut stealth = self.immersive.stealth;
         if self.desktop_state_cache.is_object() {
             stealth = jbool(&self.desktop_state_cache, "stealthMode", stealth);
         }
         if self.immersive_sync_playback(ctx, &sid) {
-            step_delta = Some(1);
+            self.handle_immersive_episode_ended();
         }
         if self.immersive.show_comments && self.immersive.details_sid != sid {
             self.immersive.details_loading = true;
@@ -2446,12 +2716,20 @@ impl HgGuiApp {
 
         // Keyboard navigation while immersive page is focused (ignored during text editing
         // or while the search panel is open, but available when the drawer is open).
-        if !ctx.wants_keyboard_input() && !locked && !self.immersive.search_open {
+        if !ctx.wants_keyboard_input() && !self.immersive.search_open {
             if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                step_delta = Some(1);
+                if episode_nav {
+                    episode_delta = Some(1);
+                } else {
+                    step_delta = Some(1);
+                }
             }
             if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-                step_delta = Some(-1);
+                if episode_nav {
+                    episode_delta = Some(-1);
+                } else {
+                    step_delta = Some(-1);
+                }
             }
         }
 
@@ -2617,56 +2895,66 @@ impl HgGuiApp {
             ),
             egui::StrokeKind::Inside,
         );
-        if !locked {
-            // Wheel gesture with cooldown / gap release from the shared model.
-            if !self.immersive.search_open && (stage_resp.hovered() || stage_resp.has_focus()) {
-                let delta_y = ctx.input(|i| i.raw_scroll_delta.y);
-                if delta_y.abs() >= 12.0 {
-                    let now = now_ms();
-                    let action = wheel_feed_action(
-                        now,
-                        delta_y as f64,
-                        self.immersive.last_wheel_at,
-                        self.immersive.last_nav_at,
-                        self.immersive.wheel_lock,
-                    );
-                    self.immersive.last_wheel_at = now;
-                    self.immersive.wheel_lock = action
-                        .get("locked")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if action
-                        .get("navigate")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                    {
-                        let d = if delta_y < 0.0 { 1 } else { -1 };
+        // Wheel gesture with cooldown / gap release from the shared model.
+        if !self.immersive.search_open && (stage_resp.hovered() || stage_resp.has_focus()) {
+            let delta_y = ctx.input(|i| i.raw_scroll_delta.y);
+            if delta_y.abs() >= 12.0 {
+                let now = now_ms();
+                let action = wheel_feed_action(
+                    now,
+                    delta_y as f64,
+                    self.immersive.last_wheel_at,
+                    self.immersive.last_nav_at,
+                    self.immersive.wheel_lock,
+                );
+                self.immersive.last_wheel_at = now;
+                self.immersive.wheel_lock = action
+                    .get("locked")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if action
+                    .get("navigate")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    let d = if delta_y < 0.0 { 1 } else { -1 };
+                    if episode_nav {
+                        episode_delta = Some(d);
+                    } else {
                         step_delta = Some(d);
                     }
                 }
             }
-            // Drag / swipe gesture.
-            if stage_resp.drag_started() {
-                self.immersive.pointer_origin = ctx.pointer_interact_pos().map(|p| p.y);
-            }
-            if stage_resp.drag_stopped() {
-                if let (Some(start), Some(pos)) =
-                    (self.immersive.pointer_origin, ctx.pointer_interact_pos())
-                {
-                    let dy = pos.y - start;
-                    if dy <= -64.0 {
+        }
+        // Drag / swipe gesture.
+        if stage_resp.drag_started() {
+            self.immersive.pointer_origin = ctx.pointer_interact_pos().map(|p| p.y);
+        }
+        if stage_resp.drag_stopped() {
+            if let (Some(start), Some(pos)) =
+                (self.immersive.pointer_origin, ctx.pointer_interact_pos())
+            {
+                let dy = pos.y - start;
+                if dy <= -64.0 {
+                    if episode_nav {
+                        episode_delta = Some(1);
+                    } else {
                         step_delta = Some(1);
-                    } else if dy >= 64.0 {
+                    }
+                } else if dy >= 64.0 {
+                    if episode_nav {
+                        episode_delta = Some(-1);
+                    } else {
                         step_delta = Some(-1);
                     }
                 }
-                self.immersive.pointer_origin = None;
             }
-            if stage_resp.clicked() && !self.immersive.stage {
-                self.immersive.stage = true;
-            } else if stage_resp.clicked() && self.immersive.stage {
-                self.immersive.stage = false;
-            }
+            self.immersive.pointer_origin = None;
+        }
+        if stage_resp.clicked() && !self.immersive.stage {
+            self.immersive.stage = true;
+        } else if stage_resp.clicked() && self.immersive.stage {
+            self.immersive.stage = false;
         }
         // Right-click context menu on stage.
         stage_resp.context_menu(|ui| {
@@ -2692,9 +2980,9 @@ impl HgGuiApp {
             }
             if ui
                 .button(translate(if locked {
-                    "解锁手势"
+                    "已锁定本剧"
                 } else {
-                    "锁定手势"
+                    "锁定本剧"
                 }))
                 .clicked()
             {
@@ -2743,11 +3031,20 @@ impl HgGuiApp {
             }
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                if chip(ui, p, "上一部", false).clicked() {
-                    step_delta = Some(-1);
-                }
-                if chip(ui, p, "下一部", false).clicked() {
-                    step_delta = Some(1);
+                if locked {
+                    if chip(ui, p, "上一集", false).clicked() {
+                        episode_delta = Some(-1);
+                    }
+                    if chip(ui, p, "下一集", false).clicked() {
+                        episode_delta = Some(1);
+                    }
+                } else {
+                    if chip(ui, p, "上一部", false).clicked() {
+                        step_delta = Some(-1);
+                    }
+                    if chip(ui, p, "下一部", false).clicked() {
+                        step_delta = Some(1);
+                    }
                 }
                 if chip(
                     ui,
@@ -2820,7 +3117,14 @@ impl HgGuiApp {
                 {
                     toggle_stealth = true;
                 }
-                if chip(ui, p, if locked { "解锁" } else { "锁定" }, locked).clicked() {
+                if chip(
+                    ui,
+                    p,
+                    if locked { "已锁定本剧" } else { "锁定本剧" },
+                    locked,
+                )
+                .clicked()
+                {
                     toggle_lock = true;
                 }
                 if danger_button(ui, p, "不感兴趣").clicked() {
@@ -2831,7 +3135,11 @@ impl HgGuiApp {
             caption(
                 ui,
                 p,
-                "滚轮 / 上下滑动 / 方向键翻剧；右键可打开上下文菜单；点击画面切换舞台模式，播完自动下一部。",
+                if locked {
+                    "本剧已锁定 · 滚轮或 ↑ ↓ 切换上下集"
+                } else {
+                    "滚轮或 ↑ ↓ 切换 · 空格播放 / 暂停"
+                },
             );
         });
 
@@ -2877,30 +3185,21 @@ impl HgGuiApp {
                 self.immersive_key.clear();
             }
         }
+        if let Some(d) = episode_delta {
+            self.immersive_step_episode(d);
+        }
         if let Some(d) = step_delta {
             self.immersive_step(d);
         }
         if toggle_lock {
-            self.immersive.locked = !self.immersive.locked;
-            self.backend.kv_set(
-                crate::backend::IMMERSIVE_LOCK_KEY,
-                if self.immersive.locked {
-                    Some("1")
-                } else {
-                    None
-                },
-            );
-            self.immersive.gesture_notice = if self.immersive.locked {
-                translate("手势导航已锁定")
-            } else {
-                translate("手势导航已解锁")
-            };
+            self.toggle_immersive_series_lock();
         }
         if random_jump {
             let seed = (now_ms() as f64 / 731.0).fract().abs();
             let next = random_feed_index(len, idx, seed);
             if next >= 0 {
                 self.stop_immersive_playback();
+                self.reset_immersive_episode_state();
                 self.immersive.index = next;
                 self.immersive.last_nav_at = now_ms();
                 self.reset_immersive_details();
@@ -3017,5 +3316,128 @@ impl HgGuiApp {
                 ctx.request_repaint();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::DemoBackend;
+    use crate::media::MockEngine;
+    use crate::pages::translate;
+    use crate::util::{ji64, jstr};
+
+    fn demo_app() -> HgGuiApp {
+        let mut app = HgGuiApp::new(
+            Box::new(DemoBackend::new()),
+            Box::new(MockEngine::default()),
+        );
+        app.announcement.visible = false;
+        app.update.notice_visible = false;
+        app.smoke_frames = None;
+        app
+    }
+
+    fn feed_items() -> Vec<Value> {
+        vec![
+            json!({"series_id": "7400000000000000001", "series_title": "春日来信"}),
+            json!({"series_id": "7400000000000000002", "series_title": "春日来信 第二季"}),
+        ]
+    }
+
+    #[test]
+    fn immersive_episode_end_unlocked_advances_to_next_drama_and_records_completion() {
+        let mut app = demo_app();
+        app.immersive.items = feed_items();
+        app.immersive.index = 0;
+        app.immersive.episodes = vec![
+            json!({"vid": "v1", "vid_index": 1, "locked": false}),
+            json!({"vid": "v2", "vid_index": 2, "locked": false}),
+        ];
+        app.immersive.episode_index = 1;
+        app.immersive.duration = 60.0;
+        app.immersive.position = 60.0;
+        app.immersive.lock_series = false;
+        app.immersive.locked = false;
+
+        app.handle_immersive_episode_ended();
+
+        assert_eq!(
+            app.immersive.index, 1,
+            "unlocked immersive playback advances to the next drama"
+        );
+        assert_eq!(app.immersive.episode_index, 0);
+        let rows = app.backend.history_rows();
+        let row = rows
+            .iter()
+            .find(|row| jstr(row, "series_id") == "7400000000000000001")
+            .expect("completion should be persisted");
+        assert_eq!(ji64(row, "vid_index", 0), 1);
+    }
+
+    #[test]
+    fn immersive_episode_end_locked_advances_episodes_then_shows_last_episode_toast() {
+        let mut app = demo_app();
+        app.immersive.items = feed_items();
+        app.immersive.index = 0;
+        app.immersive.episodes = vec![
+            json!({"vid": "v1", "vid_index": 1, "locked": false}),
+            json!({"vid": "v2", "vid_index": 2, "locked": false}),
+        ];
+        app.immersive.episode_index = 1;
+        app.immersive.duration = 60.0;
+        app.immersive.position = 60.0;
+        app.immersive.lock_series = true;
+        app.immersive.locked = false;
+
+        app.handle_immersive_episode_ended();
+
+        assert_eq!(
+            app.immersive.index, 0,
+            "locked immersive playback must stay on the current drama"
+        );
+        assert_eq!(app.immersive.episode_index, 2);
+        assert_eq!(app.immersive.episode_label, translate("第 2 集"));
+        assert!(app.immersive.completion_handled_key.is_empty());
+
+        app.immersive.duration = 60.0;
+        app.immersive.position = 60.0;
+        app.handle_immersive_episode_ended();
+
+        assert_eq!(app.immersive.index, 0);
+        assert_eq!(app.immersive.episode_index, 2);
+        let expected = translate("已经是最后一集");
+        assert_eq!(app.immersive.gesture_notice, expected);
+        assert_eq!(app.toast, expected);
+
+        let rows = app.backend.history_rows();
+        let row = rows
+            .iter()
+            .find(|row| jstr(row, "series_id") == "7400000000000000001")
+            .expect("completion should be persisted");
+        assert_eq!(ji64(row, "vid_index", 0), 2);
+    }
+
+    #[test]
+    fn immersive_locked_end_with_locked_episodes_shows_unlock_toast() {
+        let mut app = demo_app();
+        app.immersive.items = feed_items();
+        app.immersive.index = 0;
+        app.immersive.episodes = vec![
+            json!({"vid": "v1", "vid_index": 1, "locked": false}),
+            json!({"vid": "v2", "vid_index": 2, "locked": true}),
+        ];
+        app.immersive.episode_index = 1;
+        app.immersive.duration = 30.0;
+        app.immersive.position = 30.0;
+        app.immersive.lock_series = true;
+
+        app.handle_immersive_episode_ended();
+
+        assert_eq!(app.immersive.index, 0);
+        assert_eq!(app.immersive.episode_index, 1);
+        let expected = translate("已播完可播放集数，其余集数需在来源平台解锁");
+        assert_eq!(app.immersive.gesture_notice, expected);
+        assert_eq!(app.toast, expected);
     }
 }

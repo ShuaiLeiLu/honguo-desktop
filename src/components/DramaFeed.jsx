@@ -47,7 +47,7 @@ function DramaFeed({ active = true, onNavigate }) {
   const selected = items[index];
   const random = category === 'random';
   const ranking = source === 'hongguo';
-  const sourceLabel = mediaSourceLabel(source, mediaSources);
+  const sourceLabel = t(mediaSourceLabel(source, mediaSources));
   itemsRef.current = items;
   selectedIdRef.current = selected ? String(selected.series_id) : '';
 
@@ -207,7 +207,7 @@ function DramaFeed({ active = true, onNavigate }) {
     </div>
     {random ? <RandomDrama active={active} refreshKey={randomRefresh} onNavigate={onNavigate} /> : <>
       {sourcesError && <p className="drama-feed-hint" role="status">{t("来源列表更新失败，暂用上次列表；可在设置重新保存来源后重试。")}</p>}
-      <div className="drama-feed-list-meta"><p>{t(ranking ? catalogChannel === 'app' ? '红果 App 热播榜' : '红果官网热播榜' : `${sourceLabel} · 来源片单`)}{t(items.length > 0 ? ` · 本次 ${items.length} 部` : '')}</p><span>{t(ranking ? '按来源榜单顺序' : '按来源目录顺序，不代表热播排名')}</span></div>
+      <div className="drama-feed-list-meta"><p>{ranking ? t(catalogChannel === 'app' ? '红果 App 热播榜' : '红果官网热播榜') : t('{0} · 来源片单', [sourceLabel])}{items.length > 0 ? t(' · 本次 {0} 部', [items.length]) : ''}</p><span>{t(ranking ? '按来源榜单顺序' : '按来源目录顺序，不代表热播排名')}</span></div>
       {ranking && catalogChannel === 'app' && <p className="drama-feed-hint" role="status">{t("快速线路只显示部分片单；需要更完整的榜单时，可在“目录线路”切换到官网。")}</p>}
       {(loading || sourcesLoading) && items.length === 0 && <div className="drama-feed-state" role="status"><RefreshCw size={24} className="spin" /><p>{t(sourcesLoading ? '正在加载来源列表…' : '正在加载真实片单…')}</p>
         {loading && !sourcesLoading && <button className="btn btn-outline" onClick={cancelLoad}>{t("取消加载")}</button>}
@@ -233,7 +233,7 @@ function DramaFeed({ active = true, onNavigate }) {
           <div className="drama-feed-copy">
             <p className="drama-feed-rank">{t(ranking && selected.rank > 0 ? `榜单第 ${selected.rank} 名` : `本次片单第 ${index + 1} 部`)}{t(ranking && selected.heat ? ` · ${selected.heat}` : '')}</p>
             <h3>{selected.series_title}</h3>
-            <p className="drama-feed-tags">{[selected.episode_count > 0 && t('{0} 集', [selected.episode_count]), ...(selected.tags || [])].filter(Boolean).join(' · ') || t('来自{0}片单', [sourceLabel])}</p>
+            <p className="drama-feed-tags">{[selected.episode_count > 0 && t('{0} 集', [selected.episode_count]), ...(selected.tags || []).map(tag => t(tag))].filter(Boolean).join(' · ') || t('来自{0}片单', [sourceLabel])}</p>
             {typeof introduction === 'string' && introduction.trim() && <p className="drama-feed-intro">{introduction}</p>}
             <p className="drama-feed-play-note">{t("在「我的剧库」选集、播放，接着上次继续看。")}</p>
             <div className="drama-feed-actions"><button className="btn btn-primary" disabled={resolving} onClick={startItem}><Play size={16} />{t(resolving ? '正在打开剧库…' : '在剧库播放')}</button>
@@ -253,7 +253,9 @@ function DramaFeed({ active = true, onNavigate }) {
             <DramaPoster item={item} /><span><strong>{item.series_title}</strong><small>{t(ranking && item.rank > 0 ? `榜单第 ${item.rank} 名` : `片单第 ${index + offset + 2} 部`)}</small></span>
           </button>)}
         </div></div> : <p className="drama-feed-hint">{t("已到本次片单末尾，换个来源，或摇一摇发现新故事。")}</p>}
-        <p className="drama-feed-source">{t(ranking ? `榜单来自${catalogChannel === 'app' ? '红果 App 目录' : '红果官网公开页面'}，不是账号个性化推荐。` : `片单来自${sourceLabel}当前目录，不代表热播排名；播放以来源实际可用分集为准。`)}</p>
+        <p className="drama-feed-source">{ranking
+          ? t('榜单来自{0}，不是账号个性化推荐。', [t(catalogChannel === 'app' ? '红果 App 目录' : '红果官网公开页面')])
+          : t('片单来自{0}当前目录，不代表热播排名；播放以来源实际可用分集为准。', [sourceLabel])}</p>
       </>}
     </>}
   </section>;

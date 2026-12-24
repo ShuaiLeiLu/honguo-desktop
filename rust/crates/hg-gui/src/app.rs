@@ -43,7 +43,7 @@ pub const LANGUAGE_KEY: &str = "hongguo:language";
 pub const LAST_PAGE_KEY: &str = "hongguo:last-page";
 pub const SKIP_INTRO_KEY: &str = "hongguo:skip-intro";
 pub const SKIP_OUTRO_KEY: &str = "hongguo:skip-outro";
-pub const FALLBACK_VERSION: &str = "10.2.4";
+pub const FALLBACK_VERSION: &str = "10.2.7";
 
 fn viewport_min_size(stealth: bool, layout: &str) -> egui::Vec2 {
     if stealth {
@@ -2868,13 +2868,13 @@ mod tests {
     }
 
     #[test]
-    fn version_fallback_uses_v10_2_4() {
-        assert_eq!(FALLBACK_VERSION, "10.2.4");
+    fn version_fallback_uses_v10_2_7() {
+        assert_eq!(FALLBACK_VERSION, "10.2.7");
         let mut app = demo_app();
         app.app_info["version"] = json!("");
-        assert_eq!(app.current_version(), "10.2.4");
-        app.app_info["version"] = json!("10.2.4");
-        assert_eq!(app.current_version(), "10.2.4");
+        assert_eq!(app.current_version(), "10.2.7");
+        app.app_info["version"] = json!("10.2.7");
+        assert_eq!(app.current_version(), "10.2.7");
     }
 
     #[test]
@@ -3068,5 +3068,214 @@ mod tests {
         click_rendered_text(&mut app, &ctx, &label);
         assert_eq!(app.desktop_state_cache["stealthMode"], true);
         assert!(app.error_boundary.is_none());
+    }
+
+    #[test]
+    fn download_manager_merge_dialog_renders_coverage_warning_summary_and_danmaku() {
+        let mut app = demo_app();
+        let ctx = Context::default();
+        app.page = Page::Downloads;
+        let _ = render(&mut app, &ctx, 1280.0, 900.0);
+        let series = app
+            .downloads
+            .tasks
+            .iter()
+            .find(|t| jstr(t, "status") == "completed")
+            .map(|t| jstr(t, "series_id"))
+            .unwrap_or_else(|| "7400000000000000001".into());
+        app.downloads.merge_dialog = true;
+        app.downloads.merge_series = series.clone();
+        app.downloads.merge_preview_for = series.clone();
+        app.downloads.merge_preview = Some(json!({
+            "success": true,
+            "downloadedCount": 3,
+            "expectedTotal": 5,
+            "missingEpisodes": [4, 5],
+            "missingSummary": "第 4–5 集",
+            "pendingCount": 0,
+            "danmakuCount": 2
+        }));
+        app.downloads.merge_danmaku = true;
+        let _ = render(&mut app, &ctx, 1280.0, 900.0);
+        let out = render(&mut app, &ctx, 1280.0, 900.0);
+        assert!(app.error_boundary.is_none());
+        let texts = rendered_texts(&out);
+        let warning = crate::pages::translate("提醒：当前仅已下载 3/5 集");
+        assert!(
+            texts.iter().any(|t| t.contains(&warning)),
+            "coverage warning missing: {texts:?}"
+        );
+        let missing = crate::pages::translate("，缺少 第 4–5 集");
+        assert!(
+            texts.iter().any(|t| t.contains(&missing)),
+            "missing summary missing: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| {
+            t.contains(&crate::pages::translate("合并成功后删除已合并分集"))
+        }));
+        let danmaku_label = format!(
+            "{}{}",
+            crate::pages::translate("同时合并弹幕文件（.danmaku.json）"),
+            crate::pages::translate("（2/3 集含弹幕，无弹幕集数按时长自动隔开）")
+        );
+        assert!(
+            texts.iter().any(|t| t.contains(&danmaku_label)),
+            "danmaku merge label missing: {texts:?}"
+        );
+
+        // Contiguous series shows the completeness hint and disables danmaku by default.
+        app.downloads.merge_preview = Some(json!({
+            "success": true,
+            "downloadedCount": 5,
+            "expectedTotal": 5,
+            "missingEpisodes": [],
+            "missingSummary": "",
+            "pendingCount": 0,
+            "danmakuCount": 0
+        }));
+        app.downloads.merge_danmaku = true;
+        let _ = render(&mut app, &ctx, 1280.0, 900.0);
+        let out = render(&mut app, &ctx, 1280.0, 900.0);
+        assert!(app.error_boundary.is_none());
+        let texts = rendered_texts(&out);
+        let hint = crate::pages::translate("已检查：共 5/5 集，当前分集连续完整。");
+        assert!(
+            texts.iter().any(|t| t.contains(&hint)),
+            "coverage hint missing: {texts:?}"
+        );
+        assert!(texts
+            .iter()
+            .any(|t| t.contains(&crate::pages::translate("（当前分集暂无已下载弹幕）"))));
+        assert!(!app.downloads.merge_danmaku);
+
+        // Starting the merge forwards the mergeDanmaku option to the backend.
+        app.downloads.merge_preview = Some(json!({
+            "success": true,
+            "downloadedCount": 5,
+            "expectedTotal": 5,
+            "missingEpisodes": [],
+            "missingSummary": "",
+            "pendingCount": 0,
+            "danmakuCount": 3
+        }));
+        app.downloads.merge_danmaku = true;
+        let _ = render(&mut app, &ctx, 1280.0, 900.0);
+        let start_label = crate::pages::translate("开始合并");
+        click_rendered_text_sized(&mut app, &ctx, &start_label, 1280.0, 900.0);
+        assert!(!app.downloads.merge_dialog);
+        assert!(app.downloads.merge_preview.is_none());
+        assert!(app.downloads.merge_preview_for.is_empty());
+        let started = app
+            .downloads
+            .merge_tasks
+            .iter()
+            .find(|m| jstr(m, "seriesId") == series && jstr(m, "status") == "running")
+            .cloned()
+            .or_else(|| app.downloads.merge_tasks.last().cloned())
+            .expect("merge task created");
+        assert_eq!(started.pointer("/options/mergeDanmaku"), Some(&json!(true)));
+        assert!(app.error_boundary.is_none());
+    }
+
+    #[test]
+    fn watch_history_cloud_delete_confirmation_modal_renders_and_deletes() {
+        let mut app = demo_app();
+        let ctx = Context::default();
+        app.page = Page::History;
+        let _ = render(&mut app, &ctx, 1280.0, 900.0);
+        app.history.remove_cloud_confirm = Some(("7400000000000000001".into(), "春日来信".into()));
+        let _ = render(&mut app, &ctx, 1280.0, 900.0);
+        let out = render(&mut app, &ctx, 1280.0, 900.0);
+        assert!(app.error_boundary.is_none());
+        let texts = rendered_texts(&out);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains(&crate::pages::translate("云端观看记录确认"))),
+            "confirm modal title missing: {texts:?}"
+        );
+        let prompt = crate::pages::translate(
+            "《{0}》在红果账号云端也有观看记录，是否同时删除云端记录？（点“取消”仅移除本机记录）",
+        )
+        .replace("{0}", "春日来信");
+        assert!(
+            texts.iter().any(|t| t.contains(&prompt)),
+            "confirm modal prompt missing: {texts:?}"
+        );
+        let delete_both = crate::pages::translate("同时删除云端记录");
+        let local_only = crate::pages::translate("仅移除本机记录");
+        assert!(texts.iter().any(|t| t.contains(&delete_both)));
+        assert!(texts.iter().any(|t| t.contains(&local_only)));
+
+        click_rendered_text_sized(&mut app, &ctx, &delete_both, 1280.0, 900.0);
+        assert!(app.history.remove_cloud_confirm.is_none());
+        let expected =
+            crate::pages::translate("已移除《{0}》的本机与红果云端观看记录，视频文件不受影响。")
+                .replace("{0}", "春日来信");
+        assert_eq!(app.history.notice, expected);
+        assert!(app
+            .history
+            .rows
+            .iter()
+            .all(|row| jstr(row, "series_id") != "7400000000000000001"));
+        assert!(app.error_boundary.is_none());
+    }
+
+    #[test]
+    fn settings_shows_pure_watch_hint_and_inline_source_probe_error() {
+        let mut app = demo_app();
+        let ctx = Context::default();
+        app.page = Page::Settings;
+        app.settings.section = SettingsSection::Sidebar;
+        app.pure_watch_mode = true;
+        app.settings.pure_watch = true;
+        let out = render(&mut app, &ctx, 1280.0, 1000.0);
+        assert!(app.error_boundary.is_none());
+        let texts = rendered_texts(&out);
+        let pure_hint = crate::pages::translate(
+            "当前已开启“纯刷剧模式”，热播推荐、沉浸刷剧与红果账号入口已隐藏；关闭上方“纯刷剧模式”即可恢复显示。",
+        );
+        assert!(
+            texts.iter().any(|t| t.contains(&pure_hint)),
+            "pure watch hint missing: {texts:?}"
+        );
+
+        app.pure_watch_mode = false;
+        app.settings.pure_watch = false;
+        let out = render(&mut app, &ctx, 1280.0, 1000.0);
+        let texts = rendered_texts(&out);
+        let default_hint = crate::pages::translate(
+            "自由开启或关闭侧边栏功能入口，立即生效并记住；“软件设置”始终保留。",
+        );
+        assert!(
+            texts.iter().any(|t| t.contains(&default_hint)),
+            "default sidebar hint missing: {texts:?}"
+        );
+
+        app.settings.section = SettingsSection::SourcePack;
+        app.settings.source_order = vec!["app_race".into(), "app".into(), "web".into()];
+        app.settings.source_probes = json!({
+            "app_race": {
+                "id": "app_race",
+                "status": "ok",
+                "quality": "1080P",
+                "elapsedMs": 120
+            },
+            "app": {
+                "id": "app",
+                "status": "fail",
+                "quality": "",
+                "elapsedMs": 300,
+                "error": "模拟探测失败：连接超时"
+            }
+        });
+        let out = render(&mut app, &ctx, 1280.0, 1200.0);
+        assert!(app.error_boundary.is_none());
+        let texts = rendered_texts(&out);
+        let probe_error = crate::pages::translate("模拟探测失败：连接超时");
+        assert!(
+            texts.iter().any(|t| t.contains(&probe_error)),
+            "inline probe error missing: {texts:?}"
+        );
     }
 }

@@ -9,7 +9,7 @@
  *   4. 下载管理：进度推送、暂停/取消、重试、删除、打开所在文件夹
  *   5. 设置：下载目录、命名规则、并发数（JSON 文件持久化）
  */
-const { app, BrowserWindow, BaseWindow, View, WebContentsView, globalShortcut, ipcMain: rawIpcMain, dialog, shell, session, protocol, Menu, Notification, screen, safeStorage, Tray, nativeImage, powerSaveBlocker } = require('electron');
+const { app, BrowserWindow, BaseWindow, View, WebContentsView, globalShortcut, ipcMain: rawIpcMain, dialog, shell, session, protocol, Menu, Notification, screen, safeStorage, Tray, nativeImage, nativeTheme, powerSaveBlocker } = require('electron');
 const path = require('path');
 const IS_PREVIEW = require('./package.json').name === 'hongguo-experience-preview';
 if (IS_PREVIEW) {
@@ -7720,6 +7720,41 @@ ipcMain.handle('set-window-layout', async (event, mode) => {
 });
 
 // ===== 窗口创建 =====
+const WINDOW_CANVAS_LIGHT = '#faf9f7';
+const WINDOW_CANVAS_DARK = '#222220';
+
+function resolveWindowBackgroundColor(preference) {
+  let pref = preference;
+  if (!['system', 'light', 'dark'].includes(pref)) {
+    try { pref = store.getSettings()?.ui_theme; } catch (_) {}
+  }
+  if (!['system', 'light', 'dark'].includes(pref)) pref = 'system';
+  const isDark = pref === 'dark' || (pref === 'system' && nativeTheme?.shouldUseDarkColors === true);
+  return isDark ? WINDOW_CANVAS_DARK : WINDOW_CANVAS_LIGHT;
+}
+
+ipcMain.handle('set-window-theme', (_event, preference) => {
+  if (!['system', 'light', 'dark'].includes(preference)) return { success: false, error: '无效主题选项' };
+  try {
+    const current = store.getSettings() || {};
+    if (current.ui_theme !== preference) store.saveSettings({ ...current, ui_theme: preference });
+  } catch (_) {}
+  const bg = resolveWindowBackgroundColor(preference);
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.setBackgroundColor?.(bg);
+  } catch (_) {}
+  return { success: true, backgroundColor: bg };
+});
+
+nativeTheme?.on?.('updated', () => {
+  try {
+    const pref = store.getSettings()?.ui_theme || 'system';
+    if (pref === 'system' && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setBackgroundColor?.(resolveWindowBackgroundColor('system'));
+    }
+  } catch (_) {}
+});
+
 function createWindow() {
   const restoredWindow = restoreMainWindowBounds(store, screen);
   const { layout: restoredLayout, ...restoredBounds } = restoredWindow;
@@ -7743,7 +7778,7 @@ function createWindow() {
       trafficLightPosition: { x: 20, y: 18 },
     } : {}),
     autoHideMenuBar: true,
-    backgroundColor: '#f5f6fa',
+    backgroundColor: resolveWindowBackgroundColor(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       zoomMode: 'isolated',

@@ -433,6 +433,21 @@ fn clean_cover_or_identity(value: &str, clean_cover: Option<&dyn Fn(&str) -> Str
     }
 }
 
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map(|v| v != 0.0 && !v.is_nan()).unwrap_or(false),
+        Value::String(s) => !s.is_empty(),
+        _ => true,
+    }
+}
+
+fn truthy_field<'a>(item: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter()
+        .find_map(|key| item.get(*key).filter(|value| truthy(value)))
+}
+
 pub fn parse_likes_page(
     payload: &Value,
     clean_cover: Option<&dyn Fn(&str) -> String>,
@@ -745,51 +760,82 @@ pub fn parse_creator_profile(
     clean_cover: Option<&dyn Fn(&str) -> String>,
 ) -> Result<Value, String> {
     let data = assert_ok_code(payload, "读取创作者主页失败")?;
-    let user = data
-        .get("user_info")
-        .or_else(|| data.get("profile"))
+    let ugc = data.get("ugc_user").filter(|v| v.is_object());
+    let user = ugc
+        .and_then(|u| u.get("base_info"))
+        .filter(|v| v.is_object())
+        .or(ugc)
+        .or_else(|| {
+            data.get("user_info")
+                .and_then(|u| u.get("base_info"))
+                .filter(|v| v.is_object())
+        })
+        .or_else(|| data.get("user_info").filter(|v| v.is_object()))
+        .or_else(|| data.get("profile").filter(|v| v.is_object()))
         .unwrap_or(&data);
+    let relation = ugc
+        .and_then(|u| u.get("user_relation"))
+        .filter(|v| v.is_object());
     let uid = valid_numeric_id(
-        user.get("user_id_str")
-            .or_else(|| user.get("user_id"))
-            .or_else(|| data.get("user_id")),
+        truthy_field(user, &["user_id_str", "user_id"])
+            .or_else(|| ugc.and_then(|u| u.get("user_id")).filter(|v| truthy(v)))
+            .or_else(|| data.get("user_id").filter(|v| truthy(v))),
         5,
         30,
     );
     if uid.is_empty() {
         return Err("未找到该创作者主页".into());
     }
-    let name_src = user
-        .get("name")
-        .or_else(|| user.get("screen_name"))
-        .or_else(|| user.get("nickname"));
+    let name_src = truthy_field(user, &["user_name", "name", "screen_name", "nickname"]);
     let name = if name_src.is_some() {
         clean_text(name_src, 80)
     } else {
         "红果创作者".into()
     };
-    let avatar_s = user
-        .get("avatar_url")
-        .or_else(|| user.get("avatar"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let avatar_s = truthy_field(
+        user,
+        &["user_avatar", "expand_user_avatar", "avatar_url", "avatar"],
+    )
+    .and_then(|v| v.as_str())
+    .unwrap_or("");
     let bio_src = user
         .get("description")
         .or_else(|| user.get("intro"))
         .or_else(|| user.get("signature"));
-    let follow_status = user.get("follow_status").map(num_v).unwrap_or(0.0);
+    let follow_status = user
+        .get("follow_status")
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            relation
+                .and_then(|r| r.get("relation_type"))
+                .filter(|v| !v.is_null())
+        })
+        .map(num_v)
+        .unwrap_or(0.0);
     let following = user.get("is_following") == Some(&Value::Bool(true))
         || follow_status == 1.0
         || follow_status == 2.0;
     let followers = user
         .get("followers_count")
-        .or_else(|| user.get("fans_count"))
+        .filter(|v| !v.is_null())
+        .or_else(|| user.get("fans_count").filter(|v| !v.is_null()))
+        .or_else(|| {
+            relation
+                .and_then(|r| r.get("fans_num"))
+                .filter(|v| !v.is_null())
+        })
         .map(num_v)
         .unwrap_or(0.0)
         .max(0.0);
     let followings = user
         .get("followings_count")
-        .or_else(|| user.get("follow_count"))
+        .filter(|v| !v.is_null())
+        .or_else(|| user.get("follow_count").filter(|v| !v.is_null()))
+        .or_else(|| {
+            relation
+                .and_then(|r| r.get("follow_num"))
+                .filter(|v| !v.is_null())
+        })
         .map(num_v)
         .unwrap_or(0.0)
         .max(0.0);
@@ -1013,5 +1059,33 @@ mod tests {
         assert_eq!(creator["following"], true);
         let works = parse_creator_works(&json!({"code":0,"data":{"data_list":[{"series_id_str":"7412345678901234567","series_title":"代表作","episode_cnt":80}]}}), None).unwrap();
         assert_eq!(works["items"][0]["series_title"], "代表作");
+    }
+
+    #[test]
+    fn parses_creator_profile_ugc_base_info_and_relation() {
+        let identity = |url: &str| url.to_string();
+        let profile = parse_creator_profile(
+            &json!({
+                "code": 0,
+                "data": {
+                    "ugc_user": {
+                        "user_id": "654321",
+                        "base_info": {
+                            "user_name": "创作者乙",
+                            "user_avatar": "https://p26.douyinpic.com/avatar.jpg"
+                        },
+                        "user_relation": { "fans_num": 88, "follow_num": 12, "relation_type": 1 }
+                    }
+                }
+            }),
+            Some(&identity),
+        )
+        .unwrap();
+        assert_eq!(profile["userId"], "654321");
+        assert_eq!(profile["name"], "创作者乙");
+        assert_eq!(profile["avatar"], "https://p26.douyinpic.com/avatar.jpg");
+        assert_eq!(profile["followersCount"], 88.0);
+        assert_eq!(profile["followingCount"], 12.0);
+        assert_eq!(profile["following"], true);
     }
 }

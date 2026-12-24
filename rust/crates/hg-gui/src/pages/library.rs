@@ -35,6 +35,7 @@ pub struct HistoryState {
     pub cleanup_mode: String,
     pub check_error: String,
     pub notice: String,
+    pub remove_cloud_confirm: Option<(String, String)>,
 }
 
 impl HistoryState {
@@ -57,6 +58,7 @@ impl HistoryState {
             cleanup_mode: "completed".into(),
             check_error: String::new(),
             notice: String::new(),
+            remove_cloud_confirm: None,
         }
     }
 }
@@ -77,6 +79,9 @@ pub struct DownloadState {
     pub merge_series: String,
     pub merge_quality: String,
     pub merge_delete_sources: bool,
+    pub merge_danmaku: bool,
+    pub merge_preview: Option<Value>,
+    pub merge_preview_for: String,
     pub scan_result: String,
     pub notice: String,
     pub error: String,
@@ -163,6 +168,9 @@ impl Default for DownloadState {
             merge_series: String::new(),
             merge_quality: "auto".into(),
             merge_delete_sources: false,
+            merge_danmaku: false,
+            merge_preview: None,
+            merge_preview_for: String::new(),
             scan_result: String::new(),
             notice: String::new(),
             error: String::new(),
@@ -262,6 +270,18 @@ fn history_row_matches_search(
     false
 }
 
+fn history_series_is_numeric(series_id: &str) -> bool {
+    (6..=30).contains(&series_id.len()) && series_id.chars().all(|ch| ch.is_ascii_digit())
+}
+
+/// Fill `{0}`, `{1}` ... placeholders on a translated template string.
+fn fill_placeholders(mut text: String, values: &[&str]) -> String {
+    for (idx, value) in values.iter().enumerate() {
+        text = text.replace(&format!("{{{idx}}}"), value);
+    }
+    text
+}
+
 fn history_pending_count(history: &HistoryState) -> usize {
     let (watched_ids, head_suggestions) = history_groups_meta(history);
     history
@@ -314,7 +334,7 @@ impl HgGuiApp {
         let mut refresh_scope: Option<String> = None;
         let mut check_item: Option<String> = None;
         let mut ack_item: Option<(String, Value)> = None;
-        let mut remove_item: Option<String> = None;
+        let mut remove_item: Option<(String, String)> = None;
         let mut open_group: Option<String> = None;
         let mut cleanup_now: Option<String> = None;
         let mut play: Option<(String, String, i64, bool)> = None;
@@ -523,14 +543,30 @@ impl HgGuiApp {
             }
             self.reload_history();
         }
-        if let Some(sid) = remove_item.clone() {
-            let result = self
-                .backend
-                .history_action("remove", &json!({"series_id": sid}));
-            if result.get("success") == Some(&Value::Bool(true)) {
-                self.history.notice = translate("已移除该条观看记录");
+        if let Some((sid, title)) = remove_item.clone() {
+            let numeric_id = history_series_is_numeric(&sid);
+            let mut ask_cloud = false;
+            if numeric_id && jbool(&self.backend.account_status(), "signedIn", false) {
+                let cloud = self
+                    .backend
+                    .account_action("history", &json!({"refresh": false}));
+                let in_cloud = jarr(&cloud, "results")
+                    .iter()
+                    .any(|row| jstr(row, "series_id") == sid);
+                if in_cloud {
+                    self.history.remove_cloud_confirm = Some((sid.clone(), title));
+                    ask_cloud = true;
+                }
             }
-            self.reload_history();
+            if !ask_cloud {
+                let result = self
+                    .backend
+                    .history_action("remove", &json!({"series_id": sid}));
+                if result.get("success") == Some(&Value::Bool(true)) {
+                    self.history.notice = translate("已移除该条观看记录");
+                }
+                self.reload_history();
+            }
         }
         if let Some(mode) = cleanup_now.clone() {
             let result = self
@@ -766,7 +802,7 @@ impl HgGuiApp {
                                     reload = true;
                                 }
                                 if danger_button(ui, p, "移除").clicked() {
-                                    remove_item = Some(sid.clone());
+                                    remove_item = Some((sid.clone(), title.clone()));
                                 }
                             });
                             if let Some(obj) = self.history.decisions.as_object() {
@@ -950,6 +986,64 @@ impl HgGuiApp {
             self.history.cleanup_open = false;
             self.reload_history();
         }
+        if let Some((sid, title)) = self.history.remove_cloud_confirm.clone() {
+            let mut choice: Option<bool> = None;
+            egui::Window::new(translate("云端观看记录确认"))
+                .id(egui::Id::new("history-remove-cloud-confirm"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ui.ctx(), |ui| {
+                    let prompt = fill_placeholders(
+                        translate("《{0}》在红果账号云端也有观看记录，是否同时删除云端记录？（点“取消”仅移除本机记录）"),
+                        &[&title],
+                    );
+                    muted(ui, p, prompt);
+                    ui.horizontal(|ui| {
+                        if danger_button(ui, p, "同时删除云端记录").clicked() {
+                            choice = Some(true);
+                        }
+                        if chip(ui, p, "仅移除本机记录", false).clicked() {
+                            choice = Some(false);
+                        }
+                    });
+                });
+            if let Some(delete_cloud) = choice {
+                self.history.remove_cloud_confirm = None;
+                let local = self
+                    .backend
+                    .history_action("remove", &json!({"series_id": sid}));
+                if local.get("success") == Some(&Value::Bool(true)) {
+                    if delete_cloud {
+                        let cloud = self
+                            .backend
+                            .account_action("delete_history", &json!({"series_ids": [sid]}));
+                        if cloud.get("success") == Some(&Value::Bool(true)) {
+                            self.history.notice = fill_placeholders(
+                                translate(
+                                    "已移除《{0}》的本机与红果云端观看记录，视频文件不受影响。",
+                                ),
+                                &[&title],
+                            );
+                        } else {
+                            let raw = jstr(&cloud, "error");
+                            let reason = if raw.is_empty() {
+                                translate("请稍后在红果账号页重试")
+                            } else {
+                                translate(&raw)
+                            };
+                            self.history.notice = fill_placeholders(
+                                translate("已移除《{0}》的本机观看记录；云端记录未确认删除：{1}"),
+                                &[&title, &reason],
+                            );
+                        }
+                    } else {
+                        self.history.notice = translate("已移除该条观看记录");
+                    }
+                }
+                self.reload_history();
+            }
+        }
         if reload {
             self.reload_history();
         }
@@ -968,6 +1062,13 @@ impl HgGuiApp {
                 episode: None,
             });
         }
+    }
+
+    fn close_merge_dialog(&mut self) {
+        self.downloads.merge_dialog = false;
+        self.downloads.merge_danmaku = false;
+        self.downloads.merge_preview = None;
+        self.downloads.merge_preview_for.clear();
     }
 
     fn reload_downloads(&mut self) {
@@ -1736,15 +1837,18 @@ impl HgGuiApp {
                 let title = jstr(&m, "seriesTitle");
                 let progress = m.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32;
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(translate(&format!(
-                            "{} · {} / {} 集",
-                            title,
-                            ji64(&m, "done", 0),
-                            ji64(&m, "total", 0)
-                        )))
-                        .strong(),
-                    );
+                    let mut merge_label = translate(&format!(
+                        "{} · {} / {} 集",
+                        title,
+                        ji64(&m, "done", 0),
+                        ji64(&m, "total", 0)
+                    ));
+                    let danmaku_merged = ji64(&m, "danmakuMergedCount", 0);
+                    if danmaku_merged > 0 {
+                        merge_label
+                            .push_str(&translate(&format!(" · 已合并弹幕 {} 条", danmaku_merged)));
+                    }
+                    ui.label(egui::RichText::new(merge_label).strong());
                     status_badge(ui, p, &status);
                     caption(
                         ui,
@@ -1813,6 +1917,22 @@ impl HgGuiApp {
             }
         }
         if self.downloads.merge_dialog {
+            if !self.downloads.merge_series.is_empty()
+                && self.downloads.merge_preview_for != self.downloads.merge_series
+            {
+                let series_id = self.downloads.merge_series.clone();
+                let res = self
+                    .backend
+                    .merge_action("inspect", &json!({"series_id": series_id}));
+                self.downloads.merge_preview_for = series_id;
+                if res.get("success") == Some(&Value::Bool(true)) {
+                    self.downloads.merge_danmaku = ji64(&res, "danmakuCount", 0) > 0;
+                    self.downloads.merge_preview = Some(res);
+                } else {
+                    self.downloads.merge_danmaku = false;
+                    self.downloads.merge_preview = None;
+                }
+            }
             let mut open = true;
             let mut choices: Vec<(String, String, usize)> = Vec::new();
             for t in &self.downloads.tasks {
@@ -1826,6 +1946,62 @@ impl HgGuiApp {
                     }
                 }
             }
+            let preview = self.downloads.merge_preview.clone();
+            let mut coverage_warning: Option<String> = None;
+            let mut coverage_hint: Option<String> = None;
+            if let Some(pv) = preview.as_ref() {
+                let downloaded = ji64(pv, "downloadedCount", 0);
+                let expected = ji64(pv, "expectedTotal", 0);
+                let progress = if expected > 0 {
+                    format!("{downloaded}/{expected}")
+                } else {
+                    downloaded.to_string()
+                };
+                let missing = jarr(pv, "missingEpisodes");
+                let pending = ji64(pv, "pendingCount", 0);
+                if !missing.is_empty() || pending > 0 {
+                    let mut banner = translate(&format!("提醒：当前仅已下载 {progress} 集"));
+                    if !missing.is_empty() {
+                        banner.push_str(&translate(&format!(
+                            "，缺少 {}",
+                            jstr(pv, "missingSummary")
+                        )));
+                    }
+                    if pending > 0 {
+                        banner.push_str(&translate(&format!("（另有 {pending} 集尚未下载完成）")));
+                    }
+                    banner.push_str(&translate("。如非刻意合并部分集数，请先补齐后再合并。"));
+                    coverage_warning = Some(banner);
+                } else if downloaded > 0 {
+                    coverage_hint = Some(translate(&format!(
+                        "已检查：共 {progress} 集，当前分集连续完整。"
+                    )));
+                }
+            }
+            let danmaku_info: Option<(i64, String)> = preview.as_ref().map(|pv| {
+                let count = ji64(pv, "danmakuCount", 0);
+                let downloaded = ji64(pv, "downloadedCount", 0);
+                let suffix = if count > 0 {
+                    translate(&format!(
+                        "（{count}/{downloaded} 集含弹幕，无弹幕集数按时长自动隔开）"
+                    ))
+                } else {
+                    translate("（当前分集暂无已下载弹幕）")
+                };
+                (count, suffix)
+            });
+            let danmaku_enabled = danmaku_info
+                .as_ref()
+                .map(|(count, _)| *count > 0)
+                .unwrap_or(true);
+            if !danmaku_enabled {
+                self.downloads.merge_danmaku = false;
+            }
+            let danmaku_label = format!(
+                "{}{}",
+                translate("同时合并弹幕文件（.danmaku.json）"),
+                danmaku_info.map(|(_, suffix)| suffix).unwrap_or_default()
+            );
             egui::Window::new(translate("新建合并任务"))
                 .id(egui::Id::new("downloads-merge-dialog"))
                 .collapsible(false)
@@ -1842,9 +2018,25 @@ impl HgGuiApp {
                             self.downloads.merge_series = sid.clone();
                         }
                     }
+                    if let Some(warning) = coverage_warning.as_ref() {
+                        Frame::new()
+                            .fill(p.warning_bg())
+                            .stroke(egui::Stroke::new(1.0_f32, p.warning))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(warning).size(12.0).color(p.warning));
+                            });
+                    } else if let Some(hint) = coverage_hint.as_ref() {
+                        caption(ui, p, hint.clone());
+                    }
                     ui.checkbox(
                         &mut self.downloads.merge_delete_sources,
-                        translate("合并成功后删除源分集"),
+                        translate("合并成功后删除已合并分集"),
+                    );
+                    ui.add_enabled(
+                        danmaku_enabled,
+                        egui::Checkbox::new(&mut self.downloads.merge_danmaku, danmaku_label),
                     );
                     if !self.downloads.merge_error.is_empty() {
                         ui.label(egui::RichText::new(&self.downloads.merge_error).color(p.danger));
@@ -1874,11 +2066,14 @@ impl HgGuiApp {
                         &json!({
                             "series_id": self.downloads.merge_series,
                             "series_title": title,
-                            "options": {"deleteSources": self.downloads.merge_delete_sources}
+                            "options": {
+                                "deleteSources": self.downloads.merge_delete_sources,
+                                "mergeDanmaku": self.downloads.merge_danmaku
+                            }
                         }),
                     );
                     if res.get("success") == Some(&Value::Bool(true)) {
-                        self.downloads.merge_dialog = false;
+                        self.close_merge_dialog();
                         self.downloads.notice = translate("已创建合并任务");
                         reload = true;
                     } else {
@@ -1891,7 +2086,7 @@ impl HgGuiApp {
                 }
             }
             if !open {
-                self.downloads.merge_dialog = false;
+                self.close_merge_dialog();
             }
         }
 

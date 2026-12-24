@@ -731,6 +731,7 @@ pub struct SearchError {
     pub message: String,
     pub kind: &'static str,
     pub fallback: bool,
+    pub no_retry: bool,
     pub code: Option<String>,
 }
 
@@ -740,8 +741,14 @@ impl SearchError {
             message: message.to_string(),
             kind,
             fallback,
+            no_retry: false,
             code: None,
         }
+    }
+
+    fn with_no_retry(mut self) -> Self {
+        self.no_retry = true;
+        self
     }
 }
 
@@ -1077,7 +1084,7 @@ fn classify_search_request_error(error: &str, status: Option<u16>) -> SearchErro
         || error.to_ascii_lowercase().contains("timeout")
         || status == Some(408)
     {
-        return SearchError::new("搜索超时，请稍后重试", "timeout", false);
+        return SearchError::new("搜索超时，请稍后重试", "timeout", false).with_no_retry();
     }
     if status == Some(429) {
         return SearchError::new("搜索请求过于频繁，请稍后重试", "upstream", false);
@@ -1092,7 +1099,7 @@ fn classify_search_request_error(error: &str, status: Option<u16>) -> SearchErro
     if let Some(status) = status.filter(|s| *s >= 400) {
         return SearchError::new(&format!("搜索接口已变化（HTTP {status}）"), "format", true);
     }
-    SearchError::new(&format!("搜索网络异常：{error}"), "upstream", false)
+    SearchError::new(&format!("搜索网络异常：{error}"), "upstream", false).with_no_retry()
 }
 
 fn search_request_with<T: HttpTransport>(
@@ -1246,9 +1253,9 @@ pub fn search_hongguo_with<T: HttpTransport>(
                 return Ok(parsed);
             }
             Err(error) => {
-                let fallback = error.fallback;
+                let stop = error.fallback || error.no_retry;
                 last_error = Some(error);
-                if fallback || attempt == retries {
+                if stop || attempt == retries {
                     break;
                 }
             }
@@ -1744,5 +1751,36 @@ mod tests {
                 >= 6
         );
         let _ = Url::parse(SEARCH_ENDPOINT);
+    }
+
+    struct FailingTransport {
+        error: String,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl HttpTransport for FailingTransport {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(self.error.clone())
+        }
+    }
+
+    #[test]
+    fn search_no_retry_stops_after_timeout_or_network_failure() {
+        let timeout = FailingTransport {
+            error: "请求超时".into(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let error = search_hongguo_with(&timeout, "无重试超时", 1, 2000, 3, false).unwrap_err();
+        assert_eq!(error.kind, "timeout");
+        assert!(error.no_retry);
+        assert_eq!(timeout.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let network = FailingTransport {
+            error: "ECONNRESET".into(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let error = search_hongguo_with(&network, "无重试网络", 1, 2000, 3, false).unwrap_err();
+        assert_eq!(error.kind, "upstream");
+        assert!(error.no_retry);
+        assert_eq!(network.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

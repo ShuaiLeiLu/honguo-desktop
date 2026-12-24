@@ -104,12 +104,11 @@ export default function DiagnosticsSettings({ standalone = false } = {}) {
   const content = (
     <div className="settings-group" style={standalone ? { borderBottom: 'none', paddingBottom: 0, marginBottom: 0 } : undefined}>
       <span className="settings-label">{t('播放诊断、软解与下载维护')}</span>
-      <div className="settings-inline-row" style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 8 }}>
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
+      <div className="diagnostics-row">
+        <label className="diagnostics-backend-label">
           <span>{t('软解后端')}</span>
           <select
-            className="input-field"
-            style={{ width: 'auto', minWidth: 220 }}
+            className="input-field diagnostics-backend-select"
             value={softBackend}
             onChange={(e) => handleBackendChange(e.target.value)}
           >
@@ -123,7 +122,7 @@ export default function DiagnosticsSettings({ standalone = false } = {}) {
         </button>
       </div>
 
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+      <div className="diagnostics-row">
         <button type="button" className="btn btn-outline" disabled={busy} onClick={() => runDiagnose()}>
           <RefreshCw size={14} />
           {t(busy ? '诊断中...' : '一键诊断')}
@@ -147,12 +146,11 @@ export default function DiagnosticsSettings({ standalone = false } = {}) {
       {notice && <p className="settings-hint" role="status">{t(notice)}</p>}
 
       {report?.checks?.length > 0 && (
-        <div style={{ display: 'grid', gap: 8, marginTop: 10 }}>
+        <div className="diagnostics-checks">
           {report.summary && (
             <div
-              className={`proxy-test-result ${report.overall === 'ok' ? 'ok' : report.overall === 'warn' ? 'warn' : 'fail'}`}
+              className={`proxy-test-result diagnostics-summary ${report.overall === 'ok' ? 'ok' : report.overall === 'warn' ? 'warn' : 'fail'}`}
               role="status"
-              style={{ fontWeight: 600 }}
             >
               {report.overall === 'ok' ? <Check size={15} /> : <AlertCircle size={15} />}
               <span>{t(report.summary)}</span>
@@ -161,16 +159,15 @@ export default function DiagnosticsSettings({ standalone = false } = {}) {
           {report.checks.map((item) => (
             <div
               key={item.id}
-              className={`proxy-test-result ${item.status === 'ok' ? 'ok' : item.status === 'warn' ? 'warn' : 'fail'}`}
-              style={{ justifyContent: 'space-between', alignItems: 'center', gap: 10 }}
+              className={`proxy-test-result diagnostics-check-item ${item.status === 'ok' ? 'ok' : item.status === 'warn' ? 'warn' : 'fail'}`}
             >
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <div className="diagnostics-check-copy">
+                <div className="diagnostics-check-head">
                   {item.status === 'ok' ? <Check size={14} /> : <AlertCircle size={14} />}
                   <span><b>{t(item.name)}</b>：{t(item.detail)}</span>
                 </div>
                 {item.suggestion && (
-                  <div style={{ paddingLeft: 20, fontSize: 12, opacity: 0.88 }}>
+                  <div className="diagnostics-check-suggestion">
                     {t('说明 / 建议：')}{t(item.suggestion)}
                   </div>
                 )}

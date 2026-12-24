@@ -1,11 +1,11 @@
 .season-switcher {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
-  margin-bottom: 18px;
+  gap: 12px;
+  padding: 12px 16px;
+  margin-bottom: 20px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius);
   background: var(--bg-canvas);
 }
 .season-switcher-header {
@@ -13,7 +13,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  font-size: 12px;
+  font-size: var(--font-label);
 }
 .season-switcher-title {
   font-weight: 600;
@@ -31,11 +31,12 @@
 .season-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 12px;
-  font-size: 12px;
+  gap: 8px;
+  padding: 4px 12px;
+  min-height: 28px;
+  font-size: var(--font-label);
   border: 1px solid var(--border);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--bg-elevated);
   color: var(--text-primary);
   cursor: pointer;
@@ -57,7 +58,7 @@
   cursor: wait;
 }
 .season-pill-state {
-  font-size: 11px;
+  font-size: var(--font-caption);
   color: var(--text-secondary);
 }
 
@@ -72,21 +73,22 @@
   background: transparent;
 }
 .season-switcher-heading {
-  margin: 0 0 6px;
-  font-size: 17px;
+  margin: 0 0 8px;
+  font-size: var(--font-card);
   font-weight: 650;
   color: var(--text-primary);
 }
 .season-switcher-desc {
   margin: 0 0 12px;
-  font-size: 12px;
+  font-size: var(--font-label);
   color: var(--text-secondary);
 }
 .season-switcher-section .season-switcher-list {
-  gap: 10px;
+  gap: 12px;
 }
 .season-pill.season-pill-btn {
-  padding: 8px 14px;
-  border-radius: 8px;
-  font-size: 13px;
+  padding: 8px 16px;
+  min-height: 36px;
+  border-radius: var(--radius);
+  font-size: var(--font-body);
 }

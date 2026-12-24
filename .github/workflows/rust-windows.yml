@@ -113,6 +113,30 @@ jobs:
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "$raw/hongguo-downloader-*-win-x64.zip" $stage/
+          $cargoText = Get-Content "rust/Cargo.toml" -Raw
+          if ($cargoText -match '(?m)^\s*version\s*=\s*"([^"]+)"') {
+            $version = ($Matches[1] -replace '\.0$','')
+          } else {
+            $version = "10.2.7"
+          }
+          $portableZip = Join-Path $stage "hongguo-downloader-$version-win-x64.zip"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $portableZip).Path)
+          try {
+            $entryNames = @($archive.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+            if ($entryNames.Count -eq 0) { throw "Portable ZIP is empty" }
+            $prefix = "红果短剧-$version/"
+            $outside = @($entryNames | Where-Object { -not $_.StartsWith($prefix) })
+            if ($outside.Count -gt 0) { throw "Portable ZIP contains unexpected top-level entries: $($outside[0])" }
+            foreach ($required in @("${prefix}hongguo-drama.exe", "${prefix}portable.marker")) {
+              if ($entryNames -notcontains $required) { throw "Portable ZIP missing required entry: $required" }
+            }
+            $leakedData = @($entryNames | Where-Object { $_ -like "${prefix}data/*" -or $_ -eq "${prefix}data/" -or $_ -eq "${prefix}data" })
+            if ($leakedData.Count -gt 0) { throw "Portable ZIP leaked data entry: $($leakedData[0])" }
+          } finally {
+            $archive.Dispose()
+          }
+          Write-Output "PASS portable ZIP contains $prefix + portable.marker and no data/"
           $setupFiles = Get-ChildItem "$raw/hongguo-downloader-*-win-x64-setup.exe" -ErrorAction SilentlyContinue
           if (-not $setupFiles) { throw "NSIS setup exe was not generated" }
           Copy-Item $setupFiles.FullName $stage/

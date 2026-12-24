@@ -43,6 +43,7 @@ function applyTheme(preference) {
     root.classList.add('theme-switching');
   }
   root.dataset.theme = nextTheme;
+  try { window.electronAPI?.setWindowTheme?.(preference)?.catch?.(() => {}); } catch {}
   if (changed) {
     void root.offsetHeight;
     themeSwitchRaf = window.requestAnimationFrame(() => {

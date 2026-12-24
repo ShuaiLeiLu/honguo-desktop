@@ -227,10 +227,22 @@ impl HgGuiApp {
         self.account.upload_notice.clear();
     }
 
+    fn sync_account_from_history_response(&mut self, res: &Value) {
+        if jbool(res, "signedIn", false) {
+            if let Some(account) = res.get("account").filter(|value| value.is_object()) {
+                if let Some(status) = self.account.status.as_object_mut() {
+                    status.insert("account".into(), account.clone());
+                    status.insert("signedIn".into(), json!(true));
+                }
+            }
+        }
+    }
+
     fn load_account_tab(&mut self, tab: &str) {
         match tab {
             "history" if !self.account.history_loaded => {
                 let res = self.backend.account_action("history", &json!({}));
+                self.sync_account_from_history_response(&res);
                 self.account.history_rows = jarr(&res, "results");
                 self.account.history_loaded = true;
             }
@@ -393,7 +405,27 @@ impl HgGuiApp {
                 let progress = self.account.status.get("progress").cloned().unwrap_or(json!({}));
                 ui.horizontal_wrapped(|ui| {
                     badge(ui, p, "已登录", p.success, p.success_bg);
-                    ui.label(egui::RichText::new(jstr(&account, "nickname").is_empty().then(|| jstr(&account, "name")).unwrap_or_else(|| jstr(&account, "nickname"))).size(17.0).strong().color(p.text));
+                    let nickname = jstr(&account, "nickname");
+                    let nickname = if nickname.is_empty() {
+                        jstr(&account, "name")
+                    } else {
+                        nickname
+                    };
+                    let avatar = jstr(&account, "avatar");
+                    let nickname_response = ui.label(
+                        egui::RichText::new(nickname)
+                            .size(17.0)
+                            .strong()
+                            .color(p.text),
+                    );
+                    if !avatar.is_empty() {
+                        nickname_response.on_hover_text(format!(
+                            "{} · {}",
+                            translate("已登录红果账号"),
+                            avatar
+                        ));
+                        badge(ui, p, "已登录红果账号", p.accent_text, p.accent_soft);
+                    }
                     caption(ui, p, format!("ID {} · {}", jstr(&account, "id"), jstr(&account, "unique_id")));
                     if chip(ui, p, "退出登录", false).clicked() { logout_now = true; }
                 });
@@ -1904,6 +1936,7 @@ impl HgGuiApp {
                     .account_action("delete_history", &json!({"series_ids": ids.clone()}));
                 self.account.deleting_history = false;
                 self.account.action_busy = false;
+                self.sync_account_from_history_response(&res);
                 if let Some(results) = res.get("results").and_then(Value::as_array) {
                     self.account.history_rows = results.clone();
                     let valid_ids: HashSet<String> =

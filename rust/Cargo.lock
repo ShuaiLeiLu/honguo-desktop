@@ -1287,7 +1287,7 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
 name = "hg-account"
-version = "10.2.4"
+version = "10.2.7"
 dependencies = [
  "base64 0.22.1",
  "hg-core",
@@ -1303,7 +1303,7 @@ dependencies = [
 
 [[package]]
 name = "hg-bench"
-version = "10.2.4"
+version = "10.2.7"
 dependencies = [
  "hg-core",
  "hg-download",
@@ -1315,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "hg-core"
-version = "10.2.4"
+version = "10.2.7"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "hg-desktop"
-version = "10.2.4"
+version = "10.2.7"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1355,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "hg-download"
-version = "10.2.4"
+version = "10.2.7"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1374,7 +1374,7 @@ dependencies = [
 
 [[package]]
 name = "hg-gui"
-version = "10.2.4"
+version = "10.2.7"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "hg-media"
-version = "10.2.4"
+version = "10.2.7"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1427,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "hg-net"
-version = "10.2.4"
+version = "10.2.7"
 dependencies = [
  "base64 0.22.1",
  "hg-core",
@@ -1442,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "hg-server"
-version = "10.2.4"
+version = "10.2.7"
 dependencies = [
  "chrono",
  "hg-core",
@@ -1462,7 +1462,7 @@ dependencies = [
 
 [[package]]
 name = "hg-sources"
-version = "10.2.4"
+version = "10.2.7"
 dependencies = [
  "aes",
  "base64 0.22.1",

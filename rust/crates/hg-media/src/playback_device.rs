@@ -10,12 +10,29 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub const REGISTER_PATH: &str = "/service/2/device_register/?tt_data=a&cronet_version=8d40f833_2026-03-03&ttnet_version=4.2.243.31-douyin&use_store_region_cookie=1";
+pub const REGISTER_HOSTS: [&str; 5] = [
+    "log5-applog-lf.fqnovel.com",
+    "log5-applog-lq.fqnovel.com",
+    "log5-applog-hl.fqnovel.com",
+    "log3-applog-lf.fqnovel.com",
+    "log.snssdk.com",
+];
 pub const REGISTER_URL: &str = "https://log5-applog-lf.fqnovel.com/service/2/device_register/?tt_data=a&cronet_version=8d40f833_2026-03-03&ttnet_version=4.2.243.31-douyin&use_store_region_cookie=1";
 pub const FAILURE_MESSAGE: &str = "匿名播放设备注册失败，请检查网络，10 秒后重试";
 pub const REGISTRATION_COOLDOWN_MS: i64 = 10_000;
+pub const REGISTER_REQUEST_DEADLINE_MS: i64 = 8_000;
+pub const REGISTER_HOST_BUDGET_MS: i64 = 2_500;
+
+static REGISTER_HOST_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+pub fn reset_register_host_cursor() {
+    REGISTER_HOST_CURSOR.store(0, Ordering::SeqCst);
+}
 
 const KDF_SALT: [u8; 64] = [
     0x4d, 0xd4, 0xc2, 0xe6, 0xb8, 0x31, 0x62, 0x09, 0x0e, 0x52, 0xb3, 0xc7, 0xa6, 0x73, 0x3b, 0xa4,
@@ -703,15 +720,62 @@ impl PlaybackDeviceManager {
             ),
             ("x-ss-stub".to_string(), stub),
         ];
-        let req = RegisterRequest {
-            url: REGISTER_URL.to_string(),
-            method: "POST".to_string(),
-            headers,
-            data,
-            timeout_ms: 8000,
-            deadline_ms: now + 8000,
+        let request_deadline = now + REGISTER_REQUEST_DEADLINE_MS;
+        let mut response: Option<Value> = None;
+        let mut last_host_error: Option<RegisterError> = None;
+        for offset in 0..REGISTER_HOSTS.len() {
+            let remaining = request_deadline - self.now();
+            if remaining <= 0 {
+                last_host_error = Some(RegisterError {
+                    code: Some("ETIMEDOUT".into()),
+                    status: None,
+                    message: Some("Host registration timed out".into()),
+                });
+                break;
+            }
+            let host_index =
+                (REGISTER_HOST_CURSOR.load(Ordering::SeqCst) + offset) % REGISTER_HOSTS.len();
+            let host_budget_ms = if offset + 1 < REGISTER_HOSTS.len() {
+                remaining.min(REGISTER_HOST_BUDGET_MS)
+            } else {
+                remaining
+            };
+            let host_started = self.now();
+            let req = RegisterRequest {
+                url: format!("https://{}{}", REGISTER_HOSTS[host_index], REGISTER_PATH),
+                method: "POST".to_string(),
+                headers: headers.clone(),
+                data: data.clone(),
+                timeout_ms: host_budget_ms,
+                deadline_ms: host_started + host_budget_ms,
+            };
+            match request(&req) {
+                Ok(value) => {
+                    REGISTER_HOST_CURSOR.store(host_index, Ordering::SeqCst);
+                    response = Some(value);
+                    last_host_error = None;
+                    break;
+                }
+                Err(error) => {
+                    let is_last_host = offset + 1 >= REGISTER_HOSTS.len();
+                    last_host_error = Some(error);
+                    if is_last_host
+                        || !last_host_error
+                            .as_ref()
+                            .map(is_retryable_host_failure)
+                            .unwrap_or(false)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        let response = match response {
+            Some(value) => value,
+            None => {
+                return Err(last_host_error.unwrap_or_else(|| RegisterError::code("TIMEOUT")));
+            }
         };
-        let response = request(&req)?;
         let device_id = response_id(&response, "device_id");
         let iid = response_id(&response, "install_id");
         let code_value = response
@@ -765,10 +829,45 @@ impl PlaybackDeviceManager {
         self.registration_retry_after = 0;
         self.last_registration_failure = None;
         self.last_network_failure = None;
+        reset_register_host_cursor();
         if rotate_profile {
             self.rotate_device_profile();
         }
     }
+}
+
+fn register_error_status(error: &RegisterError) -> Option<i64> {
+    let value = error.status.as_ref()?.as_f64()?;
+    if value.is_finite() && value.fract() == 0.0 && (0.0..=10_000.0).contains(&value) {
+        Some(value as i64)
+    } else {
+        None
+    }
+}
+
+fn is_retryable_host_failure(error: &RegisterError) -> bool {
+    let code = error.code.as_deref();
+    if matches!(code, Some("ERR_CANCELED") | Some("ABORTED")) {
+        return false;
+    }
+    if matches!(code, Some("ECONNABORTED") | Some("ETIMEDOUT")) {
+        return true;
+    }
+    if let Some(status) = register_error_status(error) {
+        if status == 403 || (500..=599).contains(&status) {
+            return true;
+        }
+        if (400..=499).contains(&status) {
+            return false;
+        }
+    }
+    if let Some(message) = error.message.as_deref() {
+        let lower = message.to_ascii_lowercase();
+        if lower.contains("timed out") || lower.contains("timeout") || message.contains("超时") {
+            return true;
+        }
+    }
+    code.and_then(network_failure).is_some() || code == Some("ERR_NETWORK")
 }
 
 fn network_failure(code: &str) -> Option<String> {
@@ -910,7 +1009,22 @@ mod tests {
     use aes::cipher::BlockDecrypt;
     use flate2::read::GzDecoder;
     use std::io::Read;
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::atomic::AtomicI64;
+    use std::sync::Mutex;
+
+    static REGISTER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_register_hosts() -> std::sync::MutexGuard<'static, ()> {
+        let guard = REGISTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reset_register_host_cursor();
+        guard
+    }
+
+    fn register_url_for(host_index: usize) -> String {
+        format!("https://{}{}", REGISTER_HOSTS[host_index], REGISTER_PATH)
+    }
 
     fn manager_with_clock(now: Arc<AtomicI64>) -> PlaybackDeviceManager {
         let clock_now = now.clone();
@@ -919,6 +1033,7 @@ mod tests {
 
     #[test]
     fn rotates_profiles_and_uses_default_profiles() {
+        let _guard = lock_register_hosts();
         let mut manager = PlaybackDeviceManager::default_manager();
         assert_eq!(DEVICE_PROFILES.len(), 26);
         let first = manager.current_device_profile().clone();
@@ -1002,6 +1117,8 @@ mod tests {
 
     #[test]
     fn registration_request_decrypts_to_authenticated_gzip_json() {
+        let _guard = lock_register_hosts();
+        assert_eq!(REGISTER_URL, register_url_for(0));
         let mut manager = PlaybackDeviceManager::default_manager();
         let mut captured: Option<RegisterRequest> = None;
         let mut request = |req: &RegisterRequest| {
@@ -1120,6 +1237,7 @@ mod tests {
 
     #[test]
     fn lazy_registration_caches_identity_and_shares_failures_during_cooldown() {
+        let _guard = lock_register_hosts();
         let now = Arc::new(AtomicI64::new(10000));
         let mut manager = manager_with_clock(now.clone());
         let calls = std::cell::Cell::new(0);
@@ -1132,12 +1250,13 @@ mod tests {
         assert_eq!(first.registration_failure.as_deref(), Some("TIMEOUT"));
         assert_eq!(first.message, FAILURE_MESSAGE);
         assert!(first.network_failure.is_none());
+        assert_eq!(calls.get(), REGISTER_HOSTS.len());
         let second = manager.get_playback_device(&mut request).unwrap_err();
         assert_eq!(second, first);
-        assert_eq!(calls.get(), 1);
+        assert_eq!(calls.get(), REGISTER_HOSTS.len());
         now.store(19999, Ordering::SeqCst);
         let _ = manager.get_playback_device(&mut request).unwrap_err();
-        assert_eq!(calls.get(), 1);
+        assert_eq!(calls.get(), REGISTER_HOSTS.len());
         now.store(20000, Ordering::SeqCst);
         let mut ok = |_req: &RegisterRequest| {
             Ok(
@@ -1158,6 +1277,7 @@ mod tests {
 
     #[test]
     fn registers_failure_reasons_cooldown_and_fresh_registration_behavior() {
+        let _guard = lock_register_hosts();
         let now = Arc::new(AtomicI64::new(50000));
         let mut manager = manager_with_clock(now.clone());
         let calls = std::cell::Cell::new(0);
@@ -1201,6 +1321,7 @@ mod tests {
 
     #[test]
     fn failure_reason_whitelist_and_response_id_precision() {
+        let _guard = lock_register_hosts();
         let cases: Vec<(RegisterError, &str)> = vec![
             (RegisterError::code("ETIMEDOUT"), "TIMEOUT"),
             (RegisterError::code("ECONNABORTED"), "TIMEOUT"),
@@ -1287,5 +1408,115 @@ mod tests {
         assert!(manager_with_clock(Arc::new(AtomicI64::new(1)))
             .get_playback_device(&mut |_| Ok(Value::Null))
             .is_err());
+    }
+
+    #[test]
+    fn registration_falls_back_to_backup_hosts_for_retryable_failures() {
+        let _guard = lock_register_hosts();
+        let failures = [
+            RegisterError::status(500),
+            RegisterError::status(403),
+            RegisterError::code("ENOTFOUND"),
+            RegisterError::code("ECONNRESET"),
+            RegisterError::code("ETIMEDOUT"),
+            RegisterError::code("ECONNABORTED"),
+            RegisterError::code("ERR_NETWORK"),
+            RegisterError {
+                code: None,
+                status: None,
+                message: Some("Host registration timed out".into()),
+            },
+        ];
+        for failure in failures {
+            reset_register_host_cursor();
+            let now = Arc::new(AtomicI64::new(100_000));
+            let mut manager = manager_with_clock(now);
+            let mut hosts: Vec<String> = Vec::new();
+            let mut budgets: Vec<i64> = Vec::new();
+            let mut request = |req: &RegisterRequest| {
+                hosts.push(req.url.clone());
+                budgets.push(req.timeout_ms);
+                if hosts.len() == 1 {
+                    Err(failure.clone())
+                } else {
+                    Ok(json!({"device_id": "555666", "install_id": "777888"}))
+                }
+            };
+            let identity = manager
+                .register_playback_device(&mut request, None, false)
+                .unwrap();
+            assert_eq!(identity.device_id, "555666");
+            assert_eq!(identity.iid, "777888");
+            assert_eq!(hosts, vec![register_url_for(0), register_url_for(1)]);
+            assert_eq!(budgets, vec![2_500, 2_500]);
+            assert_eq!(REGISTER_HOST_CURSOR.load(Ordering::SeqCst), 1);
+            // Sticky cursor starts the next registration from the winning host.
+            let mut second_hosts: Vec<String> = Vec::new();
+            let mut second = |req: &RegisterRequest| {
+                second_hosts.push(req.url.clone());
+                Ok(json!({"device_id": "222333", "install_id": "444555"}))
+            };
+            let second_identity = manager
+                .register_playback_device(&mut second, None, false)
+                .unwrap();
+            assert_eq!(second_identity.device_id, "222333");
+            assert_eq!(second_hosts, vec![register_url_for(1)]);
+            assert_eq!(REGISTER_HOST_CURSOR.load(Ordering::SeqCst), 1);
+        }
+        reset_register_host_cursor();
+    }
+
+    #[test]
+    fn non_retryable_client_errors_stop_without_trying_remaining_hosts() {
+        let _guard = lock_register_hosts();
+        for status in [400_u16, 404_u16] {
+            reset_register_host_cursor();
+            let now = Arc::new(AtomicI64::new(100_000));
+            let mut manager = manager_with_clock(now);
+            let mut hosts: Vec<String> = Vec::new();
+            let mut request = |req: &RegisterRequest| {
+                hosts.push(req.url.clone());
+                Err(RegisterError::status(status))
+            };
+            let error = manager
+                .register_playback_device(&mut request, None, false)
+                .unwrap_err();
+            assert_eq!(
+                error.registration_failure.as_deref(),
+                Some(format!("HTTP_{status}").as_str())
+            );
+            assert_eq!(hosts, vec![register_url_for(0)]);
+            assert_eq!(REGISTER_HOST_CURSOR.load(Ordering::SeqCst), 0);
+        }
+        reset_register_host_cursor();
+    }
+
+    #[test]
+    fn all_hosts_failing_returns_error_after_trying_every_host() {
+        let _guard = lock_register_hosts();
+        let now = Arc::new(AtomicI64::new(100_000));
+        let mut manager = manager_with_clock(now);
+        let mut hosts: Vec<String> = Vec::new();
+        let mut budgets: Vec<i64> = Vec::new();
+        let mut request = |req: &RegisterRequest| {
+            hosts.push(req.url.clone());
+            budgets.push(req.timeout_ms);
+            Err(RegisterError::status(503))
+        };
+        let error = manager
+            .register_playback_device(&mut request, None, false)
+            .unwrap_err();
+        assert_eq!(error.code, "DEVICE_REGISTRATION_FAILED");
+        assert_eq!(error.registration_failure.as_deref(), Some("HTTP_503"));
+        assert_eq!(error.message, FAILURE_MESSAGE);
+        assert_eq!(
+            hosts,
+            (0..REGISTER_HOSTS.len())
+                .map(register_url_for)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(budgets, vec![2_500, 2_500, 2_500, 2_500, 8_000]);
+        assert_eq!(REGISTER_HOST_CURSOR.load(Ordering::SeqCst), 0);
+        reset_register_host_cursor();
     }
 }

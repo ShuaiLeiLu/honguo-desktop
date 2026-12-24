@@ -28,6 +28,19 @@ pub enum ClockSyncAction {
     HardResync,
 }
 
+/// Compare two media URLs the same way `Player.jsx` `sameMediaUrl` does.
+/// Empty sides are treated as matching so unset media never blocks playback,
+/// and parsed URLs are compared by their normalized `href`.
+pub fn same_media_url(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() || a == b {
+        return true;
+    }
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(ua), Ok(ub)) => ua.as_str() == ub.as_str(),
+        _ => false,
+    }
+}
+
 impl PlaybackStatus {
     pub fn label(&self) -> String {
         match self {
@@ -378,6 +391,11 @@ pub struct PlayerState {
     pub pending_release_movie_id: Option<String>,
     /// Set when playback reaches the end of a group; consumed by the page.
     pub group_end_pending: Option<usize>,
+    /// Identity (`series_id:current_index`) of the last natural episode end
+    /// handled by the player, matching `completionHandledRef` in `Player.jsx`.
+    pub completion_handled_key: String,
+    /// Whether the merge dialog should also merge local danmaku sidecars.
+    pub merge_danmaku: bool,
 }
 
 impl Default for PlayerState {
@@ -484,6 +502,8 @@ impl Default for PlayerState {
             cleanup_report: None,
             pending_release_movie_id: None,
             group_end_pending: None,
+            completion_handled_key: String::new(),
+            merge_danmaku: false,
         }
     }
 }
@@ -735,6 +755,7 @@ impl PlayerState {
         self.current_index = want;
         self.target_vid_index = want;
         self.current_season_id = self.series_id.clone();
+        self.completion_handled_key.clear();
         self.position = if resume {
             crate::util::jf64(detail, "resume_time", 0.0) as f32
         } else {
@@ -947,12 +968,66 @@ impl PlayerState {
             };
         }
         self.paused = !self.paused;
+        if !self.paused && !self.is_ended() {
+            self.reset_completion_handled();
+        }
         self.toast = if self.paused {
             "已暂停".into()
         } else {
             format!("正在播放 · {}×", self.rate)
         };
         self.toast_at_ms = now_ms();
+    }
+
+    /// Start/resume playback. Matches `onPlay` resetting the completion guard
+    /// when the media is not currently ended.
+    pub fn play(&mut self) {
+        if !self.is_ended() {
+            self.reset_completion_handled();
+        }
+        if self.episode().is_none() {
+            return;
+        }
+        if let PlaybackStatus::Error(_) = self.status {
+            self.status = if self.local_path.is_some() || self.online_url.is_some() {
+                PlaybackStatus::Loading
+            } else {
+                PlaybackStatus::Idle
+            };
+        }
+        self.paused = false;
+        self.toast = format!("正在播放 · {}×", self.rate);
+        self.toast_at_ms = now_ms();
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.duration > 0.0 && self.position >= self.duration - 0.5
+    }
+
+    /// Current natural-completion identity, mirroring `endedIdentity` in
+    /// `Player.jsx` (`${activeSeriesId}:${currentIndex}`).
+    pub fn ended_identity(&self) -> String {
+        format!("{}:{}", self.series_id, self.current_index)
+    }
+
+    /// Mark the current episode completion as handled.
+    pub fn mark_current_completion_handled(&mut self) -> bool {
+        let key = self.ended_identity();
+        self.mark_completion_handled(key)
+    }
+
+    /// Mark a natural completion as handled. Returns `true` only for the first
+    /// caller with this key, matching `completionHandledRef` de-duplication.
+    pub fn mark_completion_handled(&mut self, key: String) -> bool {
+        if self.completion_handled_key == key {
+            return false;
+        }
+        self.completion_handled_key = key;
+        true
+    }
+
+    pub fn reset_completion_handled(&mut self) {
+        self.completion_handled_key.clear();
     }
 
     pub fn seek(&mut self, seconds: f32) {
@@ -964,6 +1039,9 @@ impl PlayerState {
         self.position = seconds.clamp(0.0, max);
         self.outro_triggered = false;
         self.last_frame_at = -1.0;
+        if !self.is_ended() {
+            self.reset_completion_handled();
+        }
     }
 
     pub fn seek_relative(&mut self, delta: f32) {
@@ -1038,6 +1116,23 @@ impl PlayerState {
             .rev()
             .find(|ep| !ep.locked)
             .map(|ep| ep.vid_index)
+    }
+
+    /// Next episode that should play automatically after the current one.
+    /// Mirrors `nextForPlayback` in `Player.jsx`: immersive playback ignores
+    /// the autoplay toggle, while regular playback also honours `auto_next`
+    /// and automatic advancement inside the active episode group.
+    pub fn next_episode_for_playback(&self, immersive: bool) -> Option<i64> {
+        let next = self.next_episode_index()?;
+        let within_group = self
+            .active_group()
+            .map(|group| group.playable.iter().any(|ep| ep.vid_index == next))
+            .unwrap_or(false);
+        if immersive || self.auto_next || within_group {
+            Some(next)
+        } else {
+            None
+        }
     }
 
     /// Original episode references used for multi-episode grouping.
@@ -1287,6 +1382,7 @@ impl PlayerState {
         self.target_vid_index = clip.index;
         self.intro_seek_applied = true;
         self.outro_triggered = false;
+        self.completion_handled_key.clear();
         if natural {
             self.record_watched_in_group(old, &old_vid);
         }
@@ -1329,9 +1425,9 @@ impl PlayerState {
             }
             return false;
         }
-        if self.auto_next && self.next_episode_index().is_some() {
+        if let Some(next) = self.next_episode_for_playback(false) {
             self.auto_advancing = true;
-            self.next_episode();
+            self.change_episode(next);
             self.auto_advancing = false;
             self.toast = if skipped_outro {
                 "已跳过片尾，自动连播下一集".into()
@@ -1363,6 +1459,7 @@ impl PlayerState {
         self.paused = false;
         self.intro_seek_applied = false;
         self.outro_triggered = false;
+        self.completion_handled_key.clear();
         self.last_frame_at = -1.0;
         self.danmaku_items.clear();
         self.comment_items.clear();
@@ -1399,7 +1496,10 @@ impl PlayerState {
             if reaches_outro && !self.outro_triggered {
                 self.outro_triggered = true;
                 let within_group = self.next_in_group_index().is_some();
-                if (self.auto_next || within_group) && self.advance_after_episode_end(true) {
+                if (self.auto_next || within_group)
+                    && self.mark_current_completion_handled()
+                    && self.advance_after_episode_end(true)
+                {
                     return true;
                 }
                 if self.active_group().is_some() && !within_group {
@@ -1414,7 +1514,7 @@ impl PlayerState {
                 }
             }
             if self.position >= self.duration {
-                if self.advance_after_episode_end(false) {
+                if self.mark_current_completion_handled() && self.advance_after_episode_end(false) {
                     return true;
                 }
                 self.position = self.duration;
@@ -2166,5 +2266,109 @@ mod tests {
         assert!((state.position - 20.0).abs() < 1e-6);
         assert!(state.should_restart_audio_for_drift(state.clock_drift));
         assert!(state.last_clock_sync_ms > 0);
+    }
+
+    #[test]
+    fn same_media_url_matches_player_js_semantics() {
+        assert!(same_media_url("", ""));
+        assert!(same_media_url("", "https://example.com/a.mp4"));
+        assert!(same_media_url("https://example.com/a.mp4", ""));
+        assert!(same_media_url(
+            "https://example.com/a.mp4",
+            "https://example.com/a.mp4"
+        ));
+        assert!(same_media_url(
+            "https://example.com",
+            "https://example.com/"
+        ));
+        assert!(same_media_url(
+            "HTTPS://EXAMPLE.COM/video.mp4",
+            "https://example.com/video.mp4"
+        ));
+        assert!(!same_media_url(
+            "https://example.com/a.mp4",
+            "https://example.com/b.mp4"
+        ));
+        assert!(!same_media_url("https://example.com/a.mp4", "not a url"));
+        assert!(!same_media_url("not a url", "also not a url"));
+    }
+
+    #[test]
+    fn completion_handled_key_dedupes_and_resets_on_seek_or_play() {
+        let mut state = PlayerState::new();
+        state.load_series(&detail(), 1, false, &std::collections::HashMap::new());
+        state.duration = 100.0;
+        state.position = 100.0;
+        state.status = PlaybackStatus::Ready;
+        let key = state.ended_identity();
+        assert_eq!(key, "7000000000000000001:1");
+        assert!(state.mark_completion_handled(key.clone()));
+        assert!(!state.mark_completion_handled(key.clone()));
+
+        state.seek(10.0);
+        assert!(state.completion_handled_key.is_empty());
+        assert!(state.mark_completion_handled(key.clone()));
+
+        state.seek(20.0);
+        assert!(state.mark_completion_handled(key.clone()));
+        state.play();
+        assert!(
+            state.completion_handled_key.is_empty(),
+            "resume-play before the end clears the completion guard"
+        );
+        assert!(!state.paused);
+
+        state.position = 100.0;
+        assert!(state.mark_completion_handled(key.clone()));
+        state.play();
+        assert_eq!(
+            state.completion_handled_key, key,
+            "play at the ended position keeps de-duplication intact"
+        );
+    }
+
+    #[test]
+    fn tick_dedupes_natural_end_and_next_episode_for_playback_respects_modes() {
+        let mut state = PlayerState::new();
+        state.load_series(&detail(), 1, false, &std::collections::HashMap::new());
+        state.episodes[0].online_url = Some("https://example.com/1.mp4".into());
+        state.duration = 10.0;
+        state.status = PlaybackStatus::Ready;
+        state.paused = false;
+        state.auto_next = false;
+        state.position = 9.9;
+        assert!(state.tick(1.0));
+        let key = format!("{}:1", state.series_id);
+        assert_eq!(state.completion_handled_key, key);
+        assert!(state.paused);
+        assert_eq!(state.current_index, 1);
+
+        state.paused = false;
+        state.position = 9.9;
+        state.tick(1.0);
+        assert_eq!(state.current_index, 1);
+        assert_eq!(state.completion_handled_key, key);
+
+        assert_eq!(state.next_episode_for_playback(false), None);
+        assert_eq!(state.next_episode_for_playback(true), Some(3));
+        state.auto_next = true;
+        assert_eq!(state.next_episode_for_playback(false), Some(3));
+
+        let mut grouped = PlayerState::new();
+        grouped.episodes = (1..=4)
+            .map(|index| Episode {
+                vid: format!("v{index}"),
+                vid_index: index,
+                ..Default::default()
+            })
+            .collect();
+        grouped.current_index = 1;
+        grouped.group_size = 2;
+        grouped.auto_next = false;
+        assert_eq!(
+            grouped.next_episode_for_playback(false),
+            Some(2),
+            "grouped playable episodes advance even when auto_next is off"
+        );
     }
 }
