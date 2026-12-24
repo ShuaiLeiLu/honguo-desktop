@@ -8,6 +8,10 @@ on:
         description: Full frozen source SHA (must match the dispatched ref)
         type: string
         default: ''
+      arm64_runner:
+        description: macOS arm64 runner label (e.g. macos-15 or macos-26)
+        type: string
+        default: 'macos-15'
 
 permissions:
   contents: read
@@ -24,7 +28,7 @@ jobs:
           - arch: x64
             lipo_arch: x86_64
             runner: macos-15-intel
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.arch == 'arm64' && (inputs.arm64_runner || 'macos-15') || matrix.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -108,6 +112,11 @@ jobs:
           cp "$raw_zip" "$final_zip"
           app_dir=$(find dist -maxdepth 2 -type d -name '*.app' | head -n 1)
           test -d "$app_dir"
+          pkg_version=$(node -p "require('./package.json').version")
+          bundle_short_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app_dir/Contents/Info.plist")
+          bundle_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app_dir/Contents/Info.plist")
+          test "$bundle_short_version" = "$pkg_version"
+          test "$bundle_version" = "$pkg_version"
           exec_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app_dir/Contents/Info.plist")
           lipo "$app_dir/Contents/MacOS/$exec_name" -verify_arch "$LIPO_ARCH"
           test -x "$app_dir/Contents/Resources/bin/ffmpeg"

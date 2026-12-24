@@ -61,7 +61,7 @@ const { localMediaEnv } = require('./src/native/child-env');
 const { safeErrorText, sanitizeLogValue, sanitizeIpcValue } = require('./src/native/error-text');
 const { createIpcBoundary } = require('./src/native/ipc-boundary');
 const { createMediaStreamCache, parseByteRange } = require('./src/native/media-stream-cache');
-const { hasOfflineExtras, loadOfflineExtras, relinkDownloadTasks } = require('./src/native/offline-extras');
+const { hasOfflineExtras, loadOfflineExtras, relinkDownloadTasks, summarizeMergeCoverage, mergeDanmakuSidecars } = require('./src/native/offline-extras');
 const { createSqliteStore } = require('./src/native/sqlite-store');
 const { diagnoseLocalPlay, fixLoopbackProxy, openFirewallSettings } = require('./src/native/diagnostics');
 const mediaStreamCache = createMediaStreamCache();
@@ -1522,6 +1522,9 @@ let sniffWindow = null;
 let searchWindowReady = null;
 let signedSearchWindow = null;
 let signedSearchWindowReady = null;
+let webSearchCooldownUntil = 0;
+const WEB_SEARCH_COOLDOWN_MS = 60 * 1000;
+const isWebSearchNetworkFailure = message => /ERR_CONNECTION_|ERR_TIMED_OUT|ERR_NAME_NOT_RESOLVED|ERR_SSL_|ERR_TUNNEL_|ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|network|连接|超时|socket/i.test(String(message || ''));
 
 function getSearchWindow(background = false) {
   const current = background ? sniffWindow : searchWindow;
@@ -1612,8 +1615,9 @@ function getSignedSearchWindow() {
 /** 官网 SDK 会为同源 /api/search/result 请求自动补 msToken 与 a_bogus。 */
 async function signedWebSearchRequest(keyword, page, { timeout = SEARCH_TIMEOUT_MS } = {}) {
   const win = getSignedSearchWindow();
+  const loadTimeout = Math.min(timeout, 6000);
   try {
-    await timeoutAfter(signedSearchWindowReady, timeout, '搜索页面加载超时');
+    await timeoutAfter(signedSearchWindowReady, loadTimeout, '搜索页面加载超时');
     const result = await timeoutAfter(win.webContents.executeJavaScript(`(async () => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), ${Math.max(1000, timeout)});
@@ -1678,9 +1682,13 @@ async function signedWebSearchRequest(keyword, page, { timeout = SEARCH_TIMEOUT_
         signedSearchWindowReady = null;
         if (!win.isDestroyed()) win.destroy();
       }
-      throw new HongguoSearchError('搜索超时，请稍后重试', 'timeout', { cause: error });
+      webSearchCooldownUntil = Date.now() + WEB_SEARCH_COOLDOWN_MS;
+      throw new HongguoSearchError('搜索超时，请稍后重试', 'timeout', { noRetry: true, cause: error });
     }
-    throw new HongguoSearchError(`搜索页面加载失败：${error?.message || '连接失败'}`, 'upstream', { cause: error });
+    const rawMsg = error?.message || '连接失败';
+    const hardNetwork = isWebSearchNetworkFailure(rawMsg);
+    if (hardNetwork) webSearchCooldownUntil = Date.now() + WEB_SEARCH_COOLDOWN_MS;
+    throw new HongguoSearchError(`搜索页面加载失败：${rawMsg}`, 'upstream', { noRetry: hardNetwork, cause: error });
   }
 }
 
@@ -2221,19 +2229,34 @@ async function searchAtSourcePage(keyword, options = {}) {
     }
     throw new Error('该搜索通道不支持加载更多，请重新搜索');
   }
+  const webInCooldown = Date.now() < webSearchCooldownUntil;
   const appEnabled = (options?.appSearch === true || (options?.appSearch !== false && getCurrentSettings().search_app_enabled === true))
     && Date.now() >= appSearchCooldownUntil;
+  const preferAppDuringWebCooldown = !appEnabled && options?.appSearch !== false
+    && webInCooldown && Date.now() >= appSearchCooldownUntil;
+  const skipWebOnCooldown = webInCooldown && options?.appSearch !== false;
   let appFallbackError = '';
-  if (appEnabled) {
+  let appSearchSucceededEmpty = false;
+  let appPreResults = null;
+  if (appEnabled || preferAppDuringWebCooldown) {
     try {
       const appDeadline = Math.min(deadline || Date.now() + 8000, Date.now() + 8000);
       const app = await require('./src/native/hongguo-app-search').searchApp(keyword, { page: 1, deadline: appDeadline });
-      if (app.results.length && hasTitleMatch(app.results)) {
-        appSearchCooldownUntil = 0;
+      appSearchCooldownUntil = 0;
+      if (app.results.length && (hasTitleMatch(app.results) || skipWebOnCooldown)) {
         return { ...app, via: 'app', pageTitle: '', meta: { total: app.results.length, page: 1, hasMore: app.hasMore, relaxed: false } };
       }
-      appSearchCooldownUntil = 0;
-      appFallbackError = app.results.length ? 'App 搜索没有标题匹配' : 'App 搜索没有返回结果';
+      if (skipWebOnCooldown) {
+        return { ...app, success: true, results: [], via: 'app', channel: 'app', page: 1, total: 0, totalPages: 0, hasMore: false, nextPage: null, cursor: null, pageTitle: '',
+          meta: { total: 0, page: 1, hasMore: false, relaxed: false } };
+      }
+      if (app.results.length) {
+        appPreResults = { ...app, via: 'app', pageTitle: '', meta: { total: app.results.length, page: 1, hasMore: app.hasMore, relaxed: false } };
+        appFallbackError = 'App 搜索没有标题匹配';
+      } else {
+        appSearchSucceededEmpty = true;
+        appFallbackError = 'App 搜索没有返回结果';
+      }
     } catch (error) {
       appSearchCooldownUntil = Date.now() + APP_SEARCH_COOLDOWN_MS;
       appFallbackError = error.message || 'App 搜索不可用';
@@ -2341,8 +2364,7 @@ async function searchAtSourcePage(keyword, options = {}) {
   } catch (error) {
     const message = error?.message || String(error || '搜索失败');
     console.warn('[Search] 红果接口失败:', message);
-    let appSearchSucceededEmpty = false;
-    if (!appEnabled && options?.appSearch !== false && Date.now() >= appSearchCooldownUntil
+    if (!appEnabled && !preferAppDuringWebCooldown && options?.appSearch !== false && Date.now() >= appSearchCooldownUntil
       && error?.kind !== 'input' && (!deadline || deadline - Date.now() >= 1000)) {
       try {
         const appDeadline = Math.min(deadline || Date.now() + 8000, Date.now() + 8000);
@@ -2360,11 +2382,22 @@ async function searchAtSourcePage(keyword, options = {}) {
         console.warn('[Search] 官网失败后的 App 搜索也未完成:', appFallbackError);
       }
     }
+    const isWebNetworkFailure = isWebSearchNetworkFailure(message);
+    const appFallbackClean = isWebNetworkFailure && (Boolean(appPreResults) || appSearchSucceededEmpty);
     // 接口 5xx/结构变化时 App 上新列表仍可能可用，能补到当天新剧就不必只报错或空等页面嗅探。
     if (page === 1 && options?.fuzzy !== false && searchQuery.length >= 2) {
       const newRelease = await searchNewReleasesForSearch(keyword, { deadline });
       const newReleaseIssue = newRelease.error || (newRelease.partial ? 'App 上新目录只读取到部分分类' : '');
       if (newRelease.results.length) {
+        if (appFallbackClean) {
+          return { success: true, results: newRelease.results, pageTitle: '', via: 'app-new', channel: 'app-new', page: 1,
+            total: newRelease.results.length, totalPages: 0, hasMore: false, nextPage: null, cursor: null,
+            ...(newReleaseIssue ? { partial: true, error: `App 上新补搜未完成：${newReleaseIssue}` } : {}),
+            meta: { total: newRelease.results.length, page: 1, totalPages: 0, hasMore: false, relaxed: false,
+              newRelease: newRelease.results.length, newReleaseChecked: true, newReleasePartial: newRelease.partial === true,
+              ...(newReleaseIssue ? { newReleaseError: newReleaseIssue } : {}) },
+            apiError: message, appError: appFallbackError };
+        }
         return { success: true, results: newRelease.results, pageTitle: '', via: 'app-new', channel: 'app-new', page: 1,
           total: newRelease.results.length, totalPages: 0, hasMore: false, nextPage: null, cursor: null, partial: true,
           error: `官网搜索未完成：${message}；已显示 App 上新补搜结果${newReleaseIssue ? `；App 上新补搜未完成：${newReleaseIssue}` : ''}`,
@@ -2373,7 +2406,7 @@ async function searchAtSourcePage(keyword, options = {}) {
             ...(newReleaseIssue ? { newReleaseError: newReleaseIssue } : {}) },
           apiError: message, appError: appFallbackError };
       }
-      if (newRelease.checked && newReleaseIssue) {
+      if (newRelease.checked && newReleaseIssue && !appFallbackClean) {
         return { success: false, results: [], via: 'app-new', channel: 'app-new', page: 1, partial: true,
           error: `官网搜索未完成：${message}；App 上新补搜未完成：${newReleaseIssue}`,
           meta: { total: 0, page: 1, totalPages: 0, hasMore: false, relaxed: false,
@@ -2382,7 +2415,9 @@ async function searchAtSourcePage(keyword, options = {}) {
           apiError: message, appError: appFallbackError };
       }
     }
-    const isWebNetworkFailure = /ERR_CONNECTION_|ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|network|连接|超时|socket/i.test(message);
+    if (appPreResults && isWebNetworkFailure) {
+      return { ...appPreResults, apiError: message };
+    }
     if (appSearchSucceededEmpty && isWebNetworkFailure) {
       return { success: true, results: [], via: 'app', channel: 'app', page: 1, total: 0, totalPages: 0, hasMore: false, nextPage: null, cursor: null, pageTitle: '', apiError: message,
         meta: { total: 0, page: 1, hasMore: false, relaxed: false } };
@@ -3597,6 +3632,26 @@ function collectSeriesEpisodeFiles(seriesId, seriesTitle) {
   };
 }
 
+ipcMain.handle('inspect-merge-series', async (_event, seriesId) => {
+  try {
+    const sid = String(seriesId || '').trim();
+    if (!sid) return { success: false, error: '请选择要合并的短剧' };
+    const entry = seriesRegistry.find(s => String(s.series_id) === sid);
+    const seriesTitle = entry?.series_title || downloadTasks.find(t => String(t.hongguoInfo?.series_id) === sid)?.hongguoInfo.series_title || '未命名短剧';
+    const { ordered } = collectSeriesEpisodeFiles(sid, seriesTitle);
+    const expectedTotal = Math.max(
+      Number(entry?.total) || 0,
+      Array.isArray(entry?.episodes) ? entry.episodes.length : 0,
+    );
+    const pendingStatuses = new Set(['downloading', 'queued', 'pending', 'transcoding', 'paused']);
+    const pendingCount = downloadTasks.filter(t => String(t.hongguoInfo?.series_id) === sid && pendingStatuses.has(t.status)).length;
+    const coverage = summarizeMergeCoverage({ ordered, expectedTotal, pendingCount });
+    return { success: true, seriesId: sid, seriesTitle, ...coverage };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+
 ipcMain.handle('merge-series', async (event, seriesId, outputName, options) => {
   try {
     if (mergeTempCleanup) await mergeTempCleanup;
@@ -3669,6 +3724,23 @@ ipcMain.handle('merge-series', async (event, seriesId, outputName, options) => {
           }
           task.verified = '合并输出时长与轨道校验通过';
           task.fileIdentity = readFileIdentity(output);
+          if (options?.mergeDanmaku === true) {
+            try {
+              const dmRes = await mergeDanmakuSidecars({
+                ordered,
+                durations: task.episodeDurations,
+                outputVideoPath: output,
+                seriesId: sid,
+                seriesTitle,
+              });
+              task.danmakuMergedCount = dmRes.itemCount || 0;
+              task.danmakuMatchedEpisodes = dmRes.matchedEpisodes || 0;
+              task.danmakuOutput = dmRes.written ? dmRes.path : '';
+              task.danmakuWarning = dmRes.written ? '' : '所选分集暂无可合并的本地弹幕';
+            } catch (dmError) {
+              task.danmakuWarning = `弹幕合并失败：${safeErrorText(dmError.message || '未知错误')}`;
+            }
+          }
           if (options?.deleteSources === true) {
             const cleanup = await deleteTaskRecords(sourceTaskIds.filter(taskId => {
               const source = downloadTasks.find(item => item.id === taskId);
@@ -3689,6 +3761,7 @@ ipcMain.handle('merge-series', async (event, seriesId, outputName, options) => {
         sendToRenderer(task.status === 'completed' ? 'merge-completed' : 'merge-failed', {
           id, path: output, error: task.error, verified: task.verified, storageWarning: task.storageWarning,
           cleanedCount: task.cleanedCount || 0, cleanedBytes: task.cleanedBytes || 0, cleanupWarning: task.cleanupWarning || '',
+          danmakuMergedCount: task.danmakuMergedCount || 0, danmakuOutput: task.danmakuOutput || '', danmakuWarning: task.danmakuWarning || '',
         });
       }
     })().catch(error => console.error('[Merge] 任务通知失败:', error.message)).finally(() => mergeRuns.delete(id));
@@ -6289,9 +6362,14 @@ ipcMain.handle('set-playback-source-order', async (_event, value) => {
 });
 
 let playbackTestSampleCache = null;
-async function pickPlaybackTestSample() {
+let playbackWebTestSampleCache = null;
+async function pickPlaybackTestSample(sourceId = '') {
+  const allowWebToken = sourceId === 'web';
   if (playbackTestSampleCache && playbackTestSampleCache.expiresAt > Date.now()) {
     return playbackTestSampleCache;
+  }
+  if (allowWebToken && playbackWebTestSampleCache && playbackWebTestSampleCache.expiresAt > Date.now()) {
+    return playbackWebTestSampleCache;
   }
   const loaders = [
     () => require('./src/native/hongguo-app-catalog').browseList({ source: 'hongguo', category: 'hot-drama', page: 1 }),
@@ -6314,19 +6392,32 @@ async function pickPlaybackTestSample() {
   }
   for (const item of candidates) {
     const sid = String(item.series_id);
+    let detail = null;
     try {
-      const detail = await hongguo.fetchEpisodeList(sid);
-      const episodes = Array.isArray(detail) ? detail : (Array.isArray(detail?.episodes) ? detail.episodes : []);
-      const ep = episodes.find(e => e?.vid && !e.locked) || episodes[0];
-      if (ep?.vid) {
-        playbackTestSampleCache = {
-          seriesId: sid,
-          vid: String(ep.vid),
-          expiresAt: Date.now() + 10 * 60 * 1000,
-        };
-        return playbackTestSampleCache;
+      detail = await hongguo.fetchEpisodeList(sid);
+    } catch (_) {
+      if (allowWebToken && typeof hongguo.fetchEpisodeListFromWeb === 'function') {
+        try { detail = await hongguo.fetchEpisodeListFromWeb(sid); } catch (_) {}
       }
-    } catch (_) {}
+    }
+    const episodes = Array.isArray(detail) ? detail : (Array.isArray(detail?.episodes) ? detail.episodes : []);
+    const ep = episodes.find(e => e?.vid && !e.locked) || episodes[0];
+    if (ep?.vid) {
+      const vid = String(ep.vid);
+      const isNumericVid = /^\d{1,30}$/.test(vid);
+      if (!isNumericVid && !allowWebToken) continue;
+      const sample = {
+        seriesId: sid,
+        vid,
+        expiresAt: Date.now() + 10 * 60 * 1000,
+      };
+      if (isNumericVid) {
+        playbackTestSampleCache = sample;
+      } else {
+        playbackWebTestSampleCache = sample;
+      }
+      return sample;
+    }
   }
   return null;
 }
@@ -6341,7 +6432,7 @@ ipcMain.handle('test-playback-source', async (_event, rawSourceId) => {
   }
   const startedAt = Date.now();
   try {
-    const sample = await pickPlaybackTestSample();
+    const sample = await pickPlaybackTestSample(sourceId);
     if (!sample) {
       return { success: true, ok: false, source: sourceId, elapsedMs: Date.now() - startedAt, error: '无法获取测试剧集样本，请检查网络连接' };
     }
