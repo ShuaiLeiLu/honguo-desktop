@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Draft release tag (e.g. v10.1.0)
+        description: Draft release tag (e.g. v10.2.4)
         type: string
         required: true
       source_sha:
@@ -12,7 +12,7 @@ on:
         type: string
         required: true
       version:
-        description: Artifact filename version (e.g. 10.1)
+        description: Artifact filename version (e.g. 10.2.4)
         type: string
         required: true
       windows_run_id:

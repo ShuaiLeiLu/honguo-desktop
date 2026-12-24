@@ -8,6 +8,7 @@ pub mod compat;
 pub mod danmaku_model;
 pub mod enhancement;
 pub mod ffmpeg;
+pub mod group_movie;
 pub mod hardware;
 pub mod hls;
 pub mod local_access;

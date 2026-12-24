@@ -3,8 +3,10 @@
 
 use crate::ffmpeg::{local_media_env, ProcessRunner, StdProcessRunner};
 use crate::hardware::{
-    hardware_encoder_args, is_hardware_encoder_failure, is_terminal_transcode_diagnostic,
-    parse_available_encoders, parse_progress_seconds, validate_probe_input,
+    hardware_encoder_args, hardware_encoder_input_args, hardware_encoder_label,
+    is_hardware_encoder_failure, is_hardware_encoder_name, is_terminal_transcode_diagnostic,
+    parse_available_encoders, parse_progress_seconds, platform_h264_candidates,
+    stdout_reports_encoded_frames, validate_probe_input,
 };
 use regex::Regex;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -48,11 +50,19 @@ impl TranscodeError {
     }
 }
 
+#[derive(Clone)]
+struct TranscodeWaiter {
+    token: u64,
+    priority: i32,
+    exclusive_key: Option<String>,
+}
+
 struct TranscodeSemaphoreState {
     active: usize,
     limit: usize,
     next_token: u64,
-    waiting: VecDeque<u64>,
+    waiting: Vec<TranscodeWaiter>,
+    active_by_key: HashMap<String, usize>,
 }
 
 fn transcode_semaphore() -> &'static (Mutex<TranscodeSemaphoreState>, Condvar) {
@@ -63,7 +73,8 @@ fn transcode_semaphore() -> &'static (Mutex<TranscodeSemaphoreState>, Condvar) {
                 active: 0,
                 limit: DEFAULT_MAX_CONCURRENT_TRANSCODES,
                 next_token: 1,
-                waiting: VecDeque::new(),
+                waiting: Vec::new(),
+                active_by_key: HashMap::new(),
             }),
             Condvar::new(),
         )
@@ -105,13 +116,28 @@ pub fn set_max_concurrent_transcodes(value: i64) -> usize {
 
 /// True when all transcode slots are in use or another task is already queued.
 pub fn transcode_queue_saturated() -> bool {
+    is_transcode_busy(None)
+}
+
+/// Matches `isTranscodeBusy`: busy when saturated or another task is queued;
+/// an exclusive key also reports busy when one slot for that key is active.
+pub fn is_transcode_busy(exclusive_key: Option<&str>) -> bool {
     let (lock, _) = transcode_semaphore();
     let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-    guard.active >= guard.limit || !guard.waiting.is_empty()
+    if guard.active >= guard.limit || !guard.waiting.is_empty() {
+        return true;
+    }
+    if let Some(key) = exclusive_key.filter(|k| !k.is_empty()) {
+        if guard.active_by_key.get(key).copied().unwrap_or(0) >= 1 {
+            return true;
+        }
+    }
+    false
 }
 
 pub struct TranscodeSlotGuard {
     active: bool,
+    exclusive_key: Option<String>,
 }
 
 impl TranscodeSlotGuard {
@@ -127,6 +153,19 @@ impl TranscodeSlotGuard {
         let (lock, cv) = transcode_semaphore();
         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         guard.active = guard.active.saturating_sub(1);
+        if let Some(key) = self.exclusive_key.take() {
+            let remain = guard
+                .active_by_key
+                .get(&key)
+                .copied()
+                .unwrap_or(1)
+                .saturating_sub(1);
+            if remain == 0 {
+                guard.active_by_key.remove(&key);
+            } else {
+                guard.active_by_key.insert(key, remain);
+            }
+        }
         cv.notify_all();
     }
 }
@@ -137,54 +176,115 @@ impl Drop for TranscodeSlotGuard {
     }
 }
 
-fn acquire_transcode_slot_with(
+fn best_waiter_index(guard: &TranscodeSemaphoreState) -> Option<usize> {
+    let mut best: Option<(usize, i32)> = None;
+    for (index, waiter) in guard.waiting.iter().enumerate() {
+        if let Some(key) = waiter.exclusive_key.as_deref() {
+            if guard.active_by_key.get(key).copied().unwrap_or(0) >= 1 {
+                continue;
+            }
+        }
+        match best {
+            None => best = Some((index, waiter.priority)),
+            Some((_, priority)) if waiter.priority > priority => {
+                best = Some((index, waiter.priority));
+            }
+            _ => {}
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+fn try_grant_waiter(guard: &mut TranscodeSemaphoreState, token: u64) -> bool {
+    if guard.active >= guard.limit {
+        return false;
+    }
+    let Some(best_index) = best_waiter_index(guard) else {
+        return false;
+    };
+    if guard.waiting[best_index].token != token {
+        return false;
+    }
+    let waiter = guard.waiting.remove(best_index);
+    guard.active += 1;
+    if let Some(key) = waiter.exclusive_key {
+        *guard.active_by_key.entry(key).or_insert(0) += 1;
+    }
+    true
+}
+
+fn acquire_transcode_slot_cancellable_impl(
     cancelled: &dyn Fn() -> bool,
+    exclusive_key: Option<&str>,
+    priority: i32,
 ) -> Result<TranscodeSlotGuard, TranscodeError> {
     let abort_error = || TranscodeError::new("ERR_CANCELED", "已取消下载编码统一转码");
     if cancelled() {
         return Err(abort_error());
     }
+    let key = exclusive_key
+        .filter(|k| !k.is_empty())
+        .map(|k| k.to_string());
     let (lock, cv) = transcode_semaphore();
     let token = {
         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         let token = guard.next_token;
         guard.next_token += 1;
-        if guard.active < guard.limit && guard.waiting.is_empty() {
-            guard.active += 1;
-            return Ok(TranscodeSlotGuard { active: true });
+        guard.waiting.push(TranscodeWaiter {
+            token,
+            priority,
+            exclusive_key: key.clone(),
+        });
+        if try_grant_waiter(&mut guard, token) {
+            return Ok(TranscodeSlotGuard {
+                active: true,
+                exclusive_key: key,
+            });
         }
-        guard.waiting.push_back(token);
         token
     };
     loop {
         if cancelled() {
             let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(pos) = guard.waiting.iter().position(|t| *t == token) {
+            if let Some(pos) = guard.waiting.iter().position(|w| w.token == token) {
                 guard.waiting.remove(pos);
             }
             cv.notify_all();
             return Err(abort_error());
         }
         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.active < guard.limit && guard.waiting.front() == Some(&token) {
-            guard.waiting.pop_front();
-            guard.active += 1;
-            return Ok(TranscodeSlotGuard { active: true });
+        if try_grant_waiter(&mut guard, token) {
+            return Ok(TranscodeSlotGuard {
+                active: true,
+                exclusive_key: key,
+            });
         }
         let (next, _) = cv
             .wait_timeout(guard, Duration::from_millis(25))
             .unwrap_or_else(|p| p.into_inner());
         guard = next;
-        if guard.active < guard.limit && guard.waiting.front() == Some(&token) {
-            guard.waiting.pop_front();
-            guard.active += 1;
-            return Ok(TranscodeSlotGuard { active: true });
+        if try_grant_waiter(&mut guard, token) {
+            return Ok(TranscodeSlotGuard {
+                active: true,
+                exclusive_key: key,
+            });
         }
     }
 }
 
-pub fn acquire_transcode_slot(
+/// Acquires a transcode slot with an exclusive key (e.g. `"bytevc2"`) and
+/// scheduler priority; matches `acquireTranscodeSlot` options.
+pub fn acquire_transcode_slot_with(
+    exclusive_key: Option<&str>,
+    priority: i32,
+) -> Result<TranscodeSlotGuard, TranscodeError> {
+    acquire_transcode_slot_cancellable_impl(&|| false, exclusive_key, priority)
+}
+
+pub fn acquire_transcode_slot_cancellable(
     cancel: Option<Arc<AtomicBool>>,
+    exclusive_key: Option<&str>,
+    priority: i32,
 ) -> Result<TranscodeSlotGuard, TranscodeError> {
     let cancelled = || {
         cancel
@@ -192,7 +292,13 @@ pub fn acquire_transcode_slot(
             .map(|c| c.load(Ordering::SeqCst))
             .unwrap_or(false)
     };
-    acquire_transcode_slot_with(&cancelled)
+    acquire_transcode_slot_cancellable_impl(&cancelled, exclusive_key, priority)
+}
+
+pub fn acquire_transcode_slot(
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<TranscodeSlotGuard, TranscodeError> {
+    acquire_transcode_slot_cancellable(cancel, None, 0)
 }
 
 /// FIFO queue with a dynamic concurrency limit (1..=8, default 1) for
@@ -304,38 +410,7 @@ impl Default for TranscodeQueue {
 /// HEVC encoder arguments matching `hevcEncoderArgs` in `download-codec.js`,
 /// including QSV (Intel Quick Sync) and Media Foundation (Windows) presets.
 pub fn hevc_encoder_args(encoder: &str) -> Vec<String> {
-    let args: &[&str] = match encoder {
-        "hevc_qsv" => &[
-            "-c:v",
-            "hevc_qsv",
-            "-preset",
-            "veryfast",
-            "-global_quality",
-            "25",
-            "-tag:v",
-            "hvc1",
-            "-pix_fmt",
-            "yuv420p",
-            "-threads:v",
-            "2",
-        ],
-        "hevc_mf" => &[
-            "-c:v",
-            "hevc_mf",
-            "-rate_control",
-            "quality",
-            "-quality",
-            "70",
-            "-tag:v",
-            "hvc1",
-            "-pix_fmt",
-            "yuv420p",
-            "-threads:v",
-            "2",
-        ],
-        _ => return crate::hardware::hevc_encoder_args(encoder),
-    };
-    args.iter().map(|s| s.to_string()).collect()
+    crate::hardware::hevc_encoder_args(encoder)
 }
 
 pub fn no_hevc_encoder_error() -> TranscodeError {
@@ -346,8 +421,36 @@ pub fn hevc_encoder_order_for_platform(platform: &str) -> &'static [&'static str
     match platform {
         "darwin" => &["hevc_videotoolbox", "libx265"],
         "win32" => &["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_mf", "libx265"],
-        "linux" => &["hevc_nvenc", "hevc_vaapi", "libx265"],
+        "linux" => &["hevc_nvenc", "hevc_vaapi", "hevc_qsv", "libx265"],
         _ => &["libx265"],
+    }
+}
+
+pub const DOWNLOAD_ENCODER_OPTIONS: [&str; 8] = [
+    "auto",
+    "nvenc",
+    "amf",
+    "qsv",
+    "mf",
+    "videotoolbox",
+    "vaapi",
+    "cpu",
+];
+
+/// Matches `normalizeDownloadEncoder`: missing/empty -> `"auto"`, otherwise a
+/// case-insensitive option in `DOWNLOAD_ENCODER_OPTIONS`.
+pub fn normalize_download_encoder(value: Option<&str>) -> Result<String, String> {
+    match value {
+        None => Ok("auto".to_string()),
+        Some("") => Ok("auto".to_string()),
+        Some(raw) => {
+            let normalized = raw.trim().to_lowercase();
+            if DOWNLOAD_ENCODER_OPTIONS.contains(&normalized.as_str()) {
+                Ok(normalized)
+            } else {
+                Err("下载编码器设置无效，请选择自动、显卡加速或仅 CPU".to_string())
+            }
+        }
     }
 }
 
@@ -453,10 +556,57 @@ pub fn resolve_encoders(
     hardware_encoder: Option<&str>,
     available: Option<&HashSet<String>>,
 ) -> Result<Vec<String>, TranscodeError> {
+    resolve_encoders_with_preference(
+        target_codec,
+        fast_conversion,
+        platform,
+        arch,
+        hardware_encoder,
+        available,
+        None,
+    )
+}
+
+pub fn resolve_encoders_with_preference(
+    target_codec: &str,
+    fast_conversion: bool,
+    platform: &str,
+    arch: &str,
+    hardware_encoder: Option<&str>,
+    available: Option<&HashSet<String>>,
+    download_encoder: Option<&str>,
+) -> Result<Vec<String>, TranscodeError> {
+    let encoder_pref: Option<String> = match download_encoder {
+        Some(value) if !value.is_empty() => Some(
+            normalize_download_encoder(Some(value))
+                .map_err(|message| TranscodeError::new("INVALID_OPTIONS", &message))?,
+        ),
+        _ => None,
+    };
     if target_codec == "h264" {
-        let hardware = if fast_conversion {
-            hardware_encoder
-        } else if platform == "darwin" && arch == "arm64" {
+        if encoder_pref.as_deref() == Some("cpu") {
+            return Ok(vec!["libx264".to_string()]);
+        }
+        if let Some(pref) = encoder_pref
+            .as_deref()
+            .filter(|p| *p != "auto" && *p != "cpu")
+        {
+            let _ = pref;
+            return Ok(match hardware_encoder {
+                Some(enc) if is_hardware_encoder_name(enc) => {
+                    vec![enc.to_string(), "libx264".to_string()]
+                }
+                _ => vec!["libx264".to_string()],
+            });
+        }
+        let want_hardware = encoder_pref.as_deref() == Some("auto") || fast_conversion;
+        if want_hardware {
+            return Ok(match hardware_encoder {
+                Some(enc) => vec![enc.to_string(), "libx264".to_string()],
+                None => vec!["libx264".to_string()],
+            });
+        }
+        let hardware = if platform == "darwin" && arch == "arm64" {
             Some("h264_videotoolbox")
         } else {
             None
@@ -476,7 +626,35 @@ pub fn resolve_encoders(
         if supported.is_empty() {
             return Err(no_hevc_encoder_error());
         }
-        if !fast_conversion
+        if encoder_pref.as_deref() == Some("cpu") {
+            if !supported.iter().any(|name| name == "libx265") {
+                return Err(no_hevc_encoder_error());
+            }
+            return Ok(vec!["libx265".to_string()]);
+        }
+        if let Some(pref) = encoder_pref
+            .as_deref()
+            .filter(|p| *p != "auto" && *p != "cpu")
+        {
+            let target_hw = format!("hevc_{pref}");
+            if let Some(pos) = supported.iter().position(|name| *name == target_hw) {
+                let mut ordered = vec![target_hw];
+                ordered.extend(
+                    supported
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(index, _)| *index != pos)
+                        .map(|(_, name)| name),
+                );
+                return Ok(ordered);
+            }
+            if supported.iter().any(|name| name == "libx265") {
+                return Ok(vec!["libx265".to_string()]);
+            }
+            return Ok(supported);
+        }
+        if encoder_pref.is_none()
+            && !fast_conversion
             && platform != "darwin"
             && supported.iter().any(|name| name == "libx265")
         {
@@ -486,17 +664,45 @@ pub fn resolve_encoders(
         }
         return Ok(supported);
     }
-    let mut candidates = Vec::new();
-    if platform == "darwin" && (fast_conversion || arch == "arm64") {
+    if encoder_pref.as_deref() == Some("cpu") {
+        return Ok(vec!["libx265".to_string()]);
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(pref) = encoder_pref
+        .as_deref()
+        .filter(|p| *p != "auto" && *p != "cpu")
+    {
+        let target_hw = format!("hevc_{pref}");
+        if hevc_encoder_order_for_platform(platform).contains(&target_hw.as_str()) {
+            candidates.push(target_hw);
+        }
+    } else if platform == "darwin"
+        && (encoder_pref.as_deref() == Some("auto") || fast_conversion || arch == "arm64")
+    {
         candidates.push("hevc_videotoolbox".to_string());
-    } else if fast_conversion && platform == "win32" {
-        candidates.push("hevc_nvenc".to_string());
-        candidates.push("hevc_amf".to_string());
-    } else if fast_conversion && platform == "linux" {
-        candidates.push("hevc_nvenc".to_string());
+    } else if (encoder_pref.as_deref() == Some("auto") || fast_conversion)
+        && matches!(platform, "win32" | "windows")
+    {
+        candidates.extend(
+            crate::hardware::platform_hevc_candidates(platform)
+                .iter()
+                .map(|s| s.to_string()),
+        );
+    } else if (encoder_pref.as_deref() == Some("auto") || fast_conversion) && platform == "linux" {
+        candidates.extend(
+            crate::hardware::platform_hevc_candidates(platform)
+                .iter()
+                .map(|s| s.to_string()),
+        );
     }
     candidates.push("libx265".to_string());
-    Ok(candidates)
+    let mut deduped = Vec::new();
+    for name in candidates {
+        if !deduped.contains(&name) {
+            deduped.push(name);
+        }
+    }
+    Ok(deduped)
 }
 
 pub fn resolve_download_encoders(
@@ -506,13 +712,32 @@ pub fn resolve_download_encoders(
     arch: &str,
     hardware_encoder: Option<&str>,
 ) -> Vec<String> {
-    resolve_encoders(
+    resolve_download_encoders_with_preference(
         target_codec,
         fast_conversion,
         platform,
         arch,
         hardware_encoder,
         None,
+    )
+}
+
+pub fn resolve_download_encoders_with_preference(
+    target_codec: &str,
+    fast_conversion: bool,
+    platform: &str,
+    arch: &str,
+    hardware_encoder: Option<&str>,
+    download_encoder: Option<&str>,
+) -> Vec<String> {
+    resolve_encoders_with_preference(
+        target_codec,
+        fast_conversion,
+        platform,
+        arch,
+        hardware_encoder,
+        None,
+        download_encoder,
     )
     .unwrap_or_else(|_| vec!["libx265".to_string()])
 }
@@ -525,62 +750,16 @@ fn last_65536(text: &str) -> String {
     chars.into_iter().collect()
 }
 
-fn download_video_args(
-    encoder: &str,
-    target: &str,
-    fast: bool,
-    platform: &str,
-    arch: &str,
-) -> Vec<String> {
-    if target == "hevc" {
-        return hevc_encoder_args(encoder);
-    }
-    if fast && encoder != "libx264" {
-        return hardware_encoder_args(encoder)
-            .unwrap_or_else(|_| crate::hardware::video_args_for_encoder(encoder, target, fast));
-    }
-    if encoder == "h264_videotoolbox" {
-        return [
-            "-c:v",
-            encoder,
-            "-allow_sw",
-            "0",
-            "-realtime",
-            "0",
-            "-q:v",
-            "68",
-            "-profile:v",
-            "high",
-            "-pix_fmt",
-            "yuv420p",
-            "-threads:v",
-            "2",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    }
-    let _ = (platform, arch);
-    [
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "23",
-        "-pix_fmt",
-        "yuv420p",
-        "-threads:v",
-        "2",
-        "-x264-params",
-        "lookahead_threads=1",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
+fn download_video_args(encoder: &str, target: &str, fast: bool) -> Vec<String> {
+    crate::hardware::video_args_for_encoder(
+        encoder,
+        target,
+        fast || is_hardware_encoder_name(encoder),
+    )
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
+#[allow(clippy::type_complexity)]
 pub struct DownloadTranscodeOptions {
     pub executable: Option<String>,
     pub input: String,
@@ -591,6 +770,7 @@ pub struct DownloadTranscodeOptions {
     pub platform: String,
     pub arch: String,
     pub hardware_encoder: Option<String>,
+    pub download_encoder: Option<String>,
     pub check_output:
         Option<std::sync::Arc<std::sync::Mutex<dyn FnMut(&Path) -> Result<(), String> + Send>>>,
     pub remove_output:
@@ -601,9 +781,14 @@ pub struct DownloadTranscodeOptions {
 pub struct DownloadTranscodeResult {
     pub codec: String,
     pub encoder: String,
+    pub encoder_label: String,
+    pub is_hardware: bool,
+    pub requested_specific_gpu: bool,
+    pub hardware_fallback_reason: Option<String>,
     pub size: u64,
 }
 
+#[allow(clippy::type_complexity)]
 pub fn transcode_download_codec_with<F>(
     options: &DownloadTranscodeOptions,
     mut run: F,
@@ -638,12 +823,25 @@ where
             "下载编码统一转码参数无效",
         ));
     }
-    if transcode_queue_saturated() {
+    let has_explicit_pref = options
+        .download_encoder
+        .as_deref()
+        .map(|value| !value.is_empty())
+        .unwrap_or(false);
+    let encoder_pref = if has_explicit_pref {
+        Some(
+            normalize_download_encoder(options.download_encoder.as_deref())
+                .map_err(|message| TranscodeError::new("INVALID_OPTIONS", &message))?,
+        )
+    } else {
+        None
+    };
+    if is_transcode_busy(None) {
         if let Some(cb) = on_phase.as_deref_mut() {
             cb("queued", None, Some(&target));
         }
     }
-    let _slot = acquire_transcode_slot_with(&|| cancelled())?;
+    let _slot = acquire_transcode_slot_cancellable_impl(&|| cancelled(), None, 0)?;
     if cancelled() {
         return Err(abort());
     }
@@ -652,13 +850,14 @@ where
     } else {
         None
     };
-    let encoders = resolve_encoders(
+    let encoders = resolve_encoders_with_preference(
         &target,
         options.fast_conversion,
         &options.platform,
         &options.arch,
         options.hardware_encoder.as_deref(),
         available.as_ref(),
+        options.download_encoder.as_deref(),
     )?;
     let software_fallback = encoders.last().cloned().unwrap_or_else(|| {
         if target == "hevc" {
@@ -667,23 +866,42 @@ where
             "libx264".to_string()
         }
     });
-    let decoder_threads = if options.fast_conversion { 4 } else { 2 };
+    let requested_hardware = match encoder_pref.as_deref() {
+        Some(pref) => pref != "cpu",
+        None => options.fast_conversion,
+    };
+    let requested_specific_gpu = encoder_pref
+        .as_deref()
+        .map(|pref| pref != "auto" && pref != "cpu")
+        .unwrap_or(false);
+    let decoder_threads = if requested_hardware { 4 } else { 2 };
+    let mut hardware_fallback_reason: Option<String> = if requested_hardware
+        && !encoders
+            .first()
+            .map(|enc| is_hardware_encoder_name(enc))
+            .unwrap_or(false)
+    {
+        Some("unavailable".into())
+    } else {
+        None
+    };
     let label = hg_core::download_codec::download_codec_label(Some(&target)).unwrap_or("H.264");
     let mut last_error: Option<TranscodeError> = None;
     for encoder in &encoders {
         if cancelled() {
             return Err(abort());
         }
+        let is_hardware = is_hardware_encoder_name(encoder);
+        let encoder_label = hardware_encoder_label(encoder);
+        let effective_fallback_reason = if is_hardware {
+            None
+        } else {
+            hardware_fallback_reason.clone()
+        };
         if let Some(cb) = on_phase.as_deref_mut() {
             cb("transcoding", Some(encoder.as_str()), Some(&target));
         }
-        let video_args = download_video_args(
-            encoder,
-            &target,
-            options.fast_conversion,
-            &options.platform,
-            &options.arch,
-        );
+        let video_args = download_video_args(encoder, &target, options.fast_conversion);
         let mut args: Vec<String> = vec![
             "-y".into(),
             "-hide_banner".into(),
@@ -696,13 +914,16 @@ where
             "1".into(),
             "-threads:v".into(),
             decoder_threads.to_string(),
+        ];
+        args.extend(hardware_encoder_input_args(encoder));
+        args.extend([
             "-i".into(),
             options.input.clone(),
             "-map".into(),
             "0:v:0".into(),
             "-map".into(),
             "0:a?".into(),
-        ];
+        ]);
         args.extend(video_args);
         args.extend([
             "-c:a".into(),
@@ -760,6 +981,7 @@ where
                 if let Some(cb) = on_progress.as_deref_mut() {
                     cb(0.0);
                 }
+                hardware_fallback_reason = Some("encoder-failed".into());
                 last_error = Some(error);
                 continue;
             }
@@ -788,6 +1010,14 @@ where
         return Ok(DownloadTranscodeResult {
             codec: target,
             encoder: encoder.clone(),
+            encoder_label,
+            is_hardware,
+            requested_specific_gpu,
+            hardware_fallback_reason: if is_hardware {
+                None
+            } else {
+                effective_fallback_reason
+            },
             size,
         });
     }
@@ -799,7 +1029,7 @@ where
     }))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Bytevc2ConvertOptions {
     pub executable: Option<String>,
     pub input: String,
@@ -811,6 +1041,7 @@ pub struct Bytevc2ConvertOptions {
     pub platform: String,
     pub arch: String,
     pub hardware_encoder: Option<String>,
+    pub download_encoder: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -818,11 +1049,14 @@ pub struct Bytevc2ConvertResult {
     pub codec: String,
     pub size: u64,
     pub encoder: String,
+    pub encoder_label: String,
+    pub is_hardware: bool,
     pub fast_conversion: bool,
     pub decoder_threads: usize,
     pub hardware_fallback_reason: Option<String>,
 }
 
+#[allow(clippy::type_complexity)]
 pub fn convert_bytevc2_with<F>(
     options: &Bytevc2ConvertOptions,
     mut run: F,
@@ -851,7 +1085,8 @@ where
     let max_bytes = options.max_bytes.unwrap_or(f64::INFINITY);
     if !options.duration.is_finite()
         || options.duration <= 0.0
-        || !(max_bytes > 0.0)
+        || max_bytes <= 0.0
+        || max_bytes.is_nan()
         || options.input == options.output
     {
         return Err(TranscodeError::new(
@@ -859,8 +1094,42 @@ where
             "ByteVC2 视频参数无效",
         ));
     }
-    let hardware_encoder = if options.fast_conversion {
-        options.hardware_encoder.as_deref()
+    if is_transcode_busy(Some("bytevc2")) {
+        if let Some(cb) = on_phase.as_deref_mut() {
+            cb("queued", None, Some("h264"));
+        }
+    }
+    let _slot = acquire_transcode_slot_cancellable_impl(
+        &|| cancelled(),
+        Some(crate::bytevc2::BYTEVC2_EXCLUSIVE_KEY),
+        0,
+    )?;
+    if cancelled() {
+        return Err(abort());
+    }
+    let preference = crate::bytevc2::bytevc2_encoder_preference(
+        options.fast_conversion,
+        options.download_encoder.as_deref(),
+    );
+    let force_cpu = preference.force_cpu;
+    let preferred_encoders: Option<Vec<String>> = if preference.preferred_encoders.is_empty() {
+        None
+    } else {
+        Some(preference.preferred_encoders.clone())
+    };
+    let use_hardware_probe = preference.use_hardware_probe;
+    let hardware_encoder: Option<&str> = if force_cpu {
+        None
+    } else if use_hardware_probe {
+        options.hardware_encoder.as_deref().filter(|enc| {
+            if !is_hardware_encoder_name(enc) {
+                return false;
+            }
+            match preferred_encoders.as_ref() {
+                Some(list) => list.iter().any(|name| name == enc),
+                None => true,
+            }
+        })
     } else if options.platform == "darwin" && options.arch == "arm64" {
         Some("h264_videotoolbox")
     } else {
@@ -870,9 +1139,9 @@ where
         Some(enc) => vec![enc.to_string(), "libx264".to_string()],
         None => vec!["libx264".to_string()],
     };
-    let decoder_threads = if options.fast_conversion { 4 } else { 2 };
+    let decoder_threads = if use_hardware_probe { 4 } else { 2 };
     let mut hardware_fallback_reason: Option<String> =
-        if options.fast_conversion && hardware_encoder.is_none() {
+        if use_hardware_probe && hardware_encoder.is_none() {
             Some("unavailable".into())
         } else {
             None
@@ -882,10 +1151,12 @@ where
         if cancelled() {
             return Err(abort());
         }
+        let is_hardware = is_hardware_encoder_name(encoder);
+        let encoder_label = hardware_encoder_label(encoder);
         if let Some(cb) = on_phase.as_deref_mut() {
             cb("transcoding", Some(encoder.as_str()), Some("h264"));
         }
-        let video_args = if options.fast_conversion && encoder != "libx264" {
+        let video_args = if use_hardware_probe && encoder != "libx264" {
             hardware_encoder_args(encoder)
                 .unwrap_or_else(|_| crate::hardware::video_args_for_encoder(encoder, "h264", true))
         } else if encoder == "h264_videotoolbox" {
@@ -937,9 +1208,8 @@ where
             "file,pipe".into(),
             "-filter_threads".into(),
             "1".into(),
-            "-threads:v".into(),
-            decoder_threads.to_string(),
         ];
+        args.extend(hardware_encoder_input_args(encoder));
         if let Some(key) = options.content_key.as_deref() {
             args.extend(["-decryption_key".into(), key.into()]);
         }
@@ -1038,9 +1308,15 @@ where
             codec: "h264".into(),
             size,
             encoder: encoder.clone(),
+            encoder_label,
+            is_hardware,
             fast_conversion: options.fast_conversion,
             decoder_threads,
-            hardware_fallback_reason,
+            hardware_fallback_reason: if is_hardware {
+                None
+            } else {
+                hardware_fallback_reason
+            },
         });
     }
     Err(last_error.unwrap_or_else(|| {
@@ -1069,6 +1345,7 @@ pub fn hardware_probe_args(input_args: &[String], encoder: &str) -> Result<Vec<S
     .iter()
     .map(|s| s.to_string())
     .collect();
+    args.extend(hardware_encoder_input_args(encoder));
     args.extend(input_args.iter().cloned());
     args.extend(
         ["-t", "1", "-frames:v", "12", "-map", "0:v:0", "-an"]
@@ -1080,16 +1357,25 @@ pub fn hardware_probe_args(input_args: &[String], encoder: &str) -> Result<Vec<S
     Ok(args)
 }
 
-fn is_probe_input_error(stderr: &str) -> bool {
-    Regex::new(r"Error opening input|Error reading input|Invalid data found|moov atom not found|No such file|Permission denied|No space left|Read-only file system|Disk quota|Input/output error|File too large|Cannot allocate memory|Out of memory|Error while decoding|Error submitting packet|corrupt|decryption")
-        .unwrap()
-        .is_match(stderr)
+fn probe_input_error_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"Error opening input|Error reading input|Invalid data found|moov atom not found|No such file|Permission denied|No space left|Read-only file system|Disk quota|Input/output error|File too large|Cannot allocate memory|Out of memory|Error while decoding|Error submitting packet|corrupt|decryption")
+            .unwrap()
+    })
 }
 
+fn is_probe_input_error(stderr: &str) -> bool {
+    probe_input_error_regex().is_match(stderr)
+}
+
+/// Matches `pickHardwareEncoder`, including `preferredEncoders` filtering
+/// against the platform's allowed candidate list.
 pub fn pick_hardware_encoder_with<F>(
     platform: &str,
     executable: Option<&str>,
     input_args: &[String],
+    preferred_encoders: Option<&[String]>,
     mut run: F,
 ) -> Result<Option<String>, TranscodeError>
 where
@@ -1101,11 +1387,14 @@ where
             "硬件编码检测无法读取当前视频，请重新获取片源后重试",
         ));
     }
-    let candidates: &[&str] = match platform {
-        "darwin" => &["h264_videotoolbox"],
-        "win32" => &["h264_nvenc", "h264_amf"],
-        "linux" => &["h264_nvenc"],
-        _ => &[],
+    let allowed = platform_h264_candidates(platform);
+    let candidates: Vec<String> = match preferred_encoders.filter(|list| !list.is_empty()) {
+        Some(preferred) => preferred
+            .iter()
+            .filter(|name| allowed.iter().any(|item| item == name))
+            .cloned()
+            .collect(),
+        None => allowed.iter().map(|name| name.to_string()).collect(),
     };
     if candidates.is_empty() {
         return Ok(None);
@@ -1118,7 +1407,7 @@ where
         _ => return Ok(None),
     };
     let available: Vec<String> = parse_available_encoders(&listed.stdout);
-    for encoder in candidates {
+    for encoder in &candidates {
         if !available.iter().any(|e| e == encoder) {
             continue;
         }
@@ -1132,12 +1421,8 @@ where
                     "硬件编码检测无法读取当前视频，请重新获取片源后重试",
                 ));
             }
-            if result.code == 0
-                && Regex::new(r"(?m)^frame=\s*[1-9]\d*\s*$")
-                    .unwrap()
-                    .is_match(&result.stdout)
-            {
-                return Ok(Some(encoder.to_string()));
+            if result.code == 0 && stdout_reports_encoded_frames(&result.stdout) {
+                return Ok(Some(encoder.clone()));
             }
         }
     }
@@ -1188,7 +1473,7 @@ mod tests {
         );
         assert_eq!(
             resolve_download_encoders("hevc", true, "linux", "x64", None),
-            vec!["hevc_nvenc", "libx265"]
+            vec!["hevc_nvenc", "hevc_vaapi", "hevc_qsv", "libx265"]
         );
         assert_eq!(
             resolve_download_encoders("hevc", false, "darwin", "x64", None),
@@ -1209,6 +1494,7 @@ mod tests {
             platform: "win32".into(),
             arch: "x64".into(),
             hardware_encoder: Some("h264_nvenc".into()),
+            download_encoder: None,
             check_output: None,
             remove_output: None,
         };
@@ -1250,6 +1536,7 @@ mod tests {
             platform: "linux".into(),
             arch: "x64".into(),
             hardware_encoder: None,
+            download_encoder: None,
             check_output: None,
             remove_output: None,
         };
@@ -1320,6 +1607,7 @@ mod tests {
             platform: "darwin".into(),
             arch: "arm64".into(),
             hardware_encoder: Some("h264_videotoolbox".into()),
+            download_encoder: None,
         };
         let mut calls = 0;
         let result = convert_bytevc2_with(
@@ -1392,6 +1680,7 @@ mod tests {
             "win32",
             Some("ffmpeg"),
             &["-i".into(), "/tmp/v.mp4".into()],
+            None,
             |_e, call_args| {
                 if call_args.contains(&"-encoders".to_string()) {
                     return Ok(RunResult {
@@ -1413,6 +1702,7 @@ mod tests {
             "darwin",
             Some("ffmpeg"),
             &["-i".into(), "/tmp/v.mp4".into()],
+            None,
             |_e, call_args| {
                 if call_args.contains(&"-encoders".to_string()) {
                     return Ok(RunResult {
@@ -1435,6 +1725,7 @@ mod tests {
                 "linux",
                 Some("ffmpeg"),
                 &["-i".into(), "/tmp/v.mp4".into()],
+                None,
                 |_e, _a| Ok(RunResult {
                     code: 1,
                     stdout: String::new(),
@@ -1557,7 +1848,7 @@ mod tests {
         );
         assert_eq!(
             hevc_encoder_order_for_platform("linux"),
-            &["hevc_nvenc", "hevc_vaapi", "libx265"]
+            &["hevc_nvenc", "hevc_vaapi", "hevc_qsv", "libx265"]
         );
         assert_eq!(hevc_encoder_order_for_platform("freebsd"), &["libx265"]);
         clear_encoder_list_cache();
@@ -1589,9 +1880,14 @@ mod tests {
             "win32",
             |_e, _a| -> Result<RunResult, String> { panic!("cached") }
         ));
-        assert!(!has_hevc_encoder_with(
+        assert!(has_hevc_encoder_with(
             exe,
             "linux",
+            |_e, _a| -> Result<RunResult, String> { panic!("cached") }
+        ));
+        assert!(!has_hevc_encoder_with(
+            exe,
+            "freebsd",
             |_e, _a| -> Result<RunResult, String> { panic!("cached") }
         ));
         assert!(!has_hevc_encoder_with(
@@ -1686,7 +1982,7 @@ mod tests {
         // Probe-failure fallback candidates match the legacy platform preference.
         assert_eq!(
             resolve_encoders("hevc", true, "win32", "x64", None, None).unwrap(),
-            vec!["hevc_nvenc", "hevc_amf", "libx265"]
+            vec!["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_mf", "libx265"]
         );
         assert_eq!(
             resolve_encoders("hevc", false, "darwin", "arm64", None, None).unwrap(),
@@ -1708,7 +2004,7 @@ mod tests {
                 "-tag:v",
                 "hvc1",
                 "-pix_fmt",
-                "yuv420p",
+                "nv12",
                 "-threads:v",
                 "2"
             ]
@@ -1750,6 +2046,7 @@ mod tests {
             platform: "win32".into(),
             arch: "x64".into(),
             hardware_encoder: None,
+            download_encoder: None,
             check_output: None,
             remove_output: None,
         };
@@ -1807,5 +2104,478 @@ mod tests {
         assert_eq!(error.code, "DOWNLOAD_CODEC_TRANSCODE_FAILED");
         assert!(!error.hardware_encoder_failed);
         clear_encoder_list_cache();
+    }
+
+    #[test]
+    fn shared_transcode_slots_honor_exclusive_key_and_priority() {
+        let _serial = serial_guard();
+        set_max_concurrent_transcodes(2);
+        let held = acquire_transcode_slot_with(Some("bytevc2"), 0).unwrap();
+        assert!(is_transcode_busy(Some("bytevc2")));
+        assert!(!is_transcode_busy(None));
+        let (generic_tx, generic_rx) = std::sync::mpsc::channel();
+        let generic = std::thread::spawn(move || {
+            let guard = acquire_transcode_slot_with(None, 0).unwrap();
+            generic_tx.send(()).unwrap();
+            guard
+        });
+        generic_rx
+            .recv_timeout(Duration::from_millis(1000))
+            .unwrap();
+        assert_eq!(get_active_transcode_count(), 2);
+        let (second_tx, second_rx) = std::sync::mpsc::channel();
+        let second_bytevc2 = std::thread::spawn(move || {
+            let guard = acquire_transcode_slot_with(Some("bytevc2"), 1).unwrap();
+            second_tx.send(()).unwrap();
+            guard
+        });
+        assert!(second_rx.recv_timeout(Duration::from_millis(80)).is_err());
+        // Releasing the first bytevc2 slot lets the queued bytevc2 run alongside the generic slot.
+        held.release();
+        second_rx.recv_timeout(Duration::from_millis(1000)).unwrap();
+        assert_eq!(get_active_transcode_count(), 2);
+        let generic_guard = generic.join().unwrap();
+        let second_guard = second_bytevc2.join().unwrap();
+        generic_guard.release();
+        second_guard.release();
+        assert_eq!(get_active_transcode_count(), 0);
+        assert_eq!(set_max_concurrent_transcodes(1), 1);
+
+        // Priority ordering selects the highest-priority queued waiter first.
+        let holder = acquire_transcode_slot_with(None, 0).unwrap();
+        let (low_tx, low_rx) = std::sync::mpsc::channel();
+        let low = std::thread::spawn(move || {
+            let guard = acquire_transcode_slot_with(None, 0).unwrap();
+            low_tx.send("low").unwrap();
+            guard
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        let (high_tx, high_rx) = std::sync::mpsc::channel();
+        let high = std::thread::spawn(move || {
+            let guard = acquire_transcode_slot_with(None, 5).unwrap();
+            high_tx.send("high").unwrap();
+            guard
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        holder.release();
+        assert_eq!(
+            high_rx.recv_timeout(Duration::from_millis(1000)).unwrap(),
+            "high"
+        );
+        let high_guard = high.join().unwrap();
+        assert!(low_rx.recv_timeout(Duration::from_millis(80)).is_err());
+        high_guard.release();
+        assert_eq!(
+            low_rx.recv_timeout(Duration::from_millis(1000)).unwrap(),
+            "low"
+        );
+        let low_guard = low.join().unwrap();
+        low_guard.release();
+        assert_eq!(get_active_transcode_count(), 0);
+    }
+
+    #[test]
+    fn pick_hardware_encoder_supports_preferred_qsv_mf_and_vaapi() {
+        let listing = " V....D h264_nvenc NVIDIA\n V....D h264_amf AMD\n V....D h264_qsv Intel\n V....D h264_mf MF\n";
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Vec<String>>::new()));
+        let run = |listing: &'static str,
+                   calls: std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>>| {
+            move |_e: &str, args: &[String]| -> Result<RunResult, String> {
+                calls.borrow_mut().push(args.to_vec());
+                if args.iter().any(|a| a == "-encoders") {
+                    return Ok(RunResult {
+                        code: 0,
+                        stdout: listing.into(),
+                        stderr: String::new(),
+                    });
+                }
+                Ok(RunResult {
+                    code: 0,
+                    stdout: "frame=   12\n".into(),
+                    stderr: String::new(),
+                })
+            }
+        };
+        let input = vec!["-i".to_string(), "/tmp/v.mp4".to_string()];
+        for preferred in ["h264_amf", "h264_qsv", "h264_mf"] {
+            let list = vec![preferred.to_string()];
+            let picked = pick_hardware_encoder_with(
+                "win32",
+                Some("ffmpeg"),
+                &input,
+                Some(&list),
+                run(listing, calls.clone()),
+            )
+            .unwrap();
+            assert_eq!(picked.as_deref(), Some(preferred));
+        }
+        // Linux VAAPI gets the render device prefix before -i.
+        calls.borrow_mut().clear();
+        let picked = pick_hardware_encoder_with(
+            "linux",
+            Some("ffmpeg"),
+            &input,
+            None,
+            run(" V....D h264_vaapi VAAPI\n", calls.clone()),
+        )
+        .unwrap();
+        assert_eq!(picked.as_deref(), Some("h264_vaapi"));
+        let recorded = calls.borrow();
+        let vaapi_call = recorded
+            .iter()
+            .find(|args| args.contains(&"h264_vaapi".to_string()))
+            .unwrap();
+        let device_index = vaapi_call
+            .iter()
+            .position(|a| a == "-vaapi_device")
+            .unwrap();
+        assert_eq!(vaapi_call[device_index + 1], "/dev/dri/renderD128");
+        let input_index = vaapi_call.iter().position(|a| a == "-i").unwrap();
+        assert!(device_index < input_index);
+        drop(recorded);
+        // Linux never probes Windows-only AMF.
+        calls.borrow_mut().clear();
+        let preferred = vec!["h264_amf".to_string()];
+        assert_eq!(
+            pick_hardware_encoder_with(
+                "linux",
+                Some("ffmpeg"),
+                &input,
+                Some(&preferred),
+                run(listing, calls.clone()),
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(calls.borrow().len(), 0);
+    }
+
+    #[test]
+    fn resolve_encoders_honor_download_encoder_preferences() {
+        let set = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<HashSet<String>>()
+        };
+        assert_eq!(normalize_download_encoder(None).unwrap(), "auto");
+        assert_eq!(normalize_download_encoder(Some("")).unwrap(), "auto");
+        assert_eq!(normalize_download_encoder(Some("NVENC")).unwrap(), "nvenc");
+        assert_eq!(normalize_download_encoder(Some("cpu")).unwrap(), "cpu");
+        assert!(normalize_download_encoder(Some("bogus"))
+            .unwrap_err()
+            .contains("下载编码器设置无效"));
+        assert_eq!(
+            resolve_encoders_with_preference(
+                "h264",
+                true,
+                "win32",
+                "x64",
+                Some("h264_nvenc"),
+                None,
+                Some("cpu")
+            )
+            .unwrap(),
+            vec!["libx264"]
+        );
+        assert_eq!(
+            resolve_encoders_with_preference(
+                "h264",
+                false,
+                "win32",
+                "x64",
+                Some("h264_amf"),
+                None,
+                Some("amf")
+            )
+            .unwrap(),
+            vec!["h264_amf", "libx264"]
+        );
+        assert_eq!(
+            resolve_encoders_with_preference(
+                "h264",
+                false,
+                "win32",
+                "x64",
+                None,
+                None,
+                Some("amf")
+            )
+            .unwrap(),
+            vec!["libx264"]
+        );
+        // Explicit auto probes hardware even without fast conversion (darwin arm64 fallback only when unset).
+        assert_eq!(
+            resolve_encoders_with_preference(
+                "h264",
+                false,
+                "darwin",
+                "arm64",
+                None,
+                None,
+                Some("auto")
+            )
+            .unwrap(),
+            vec!["libx264"]
+        );
+        let hevc_available = set(&["hevc_amf", "libx265"]);
+        assert_eq!(
+            resolve_encoders_with_preference(
+                "hevc",
+                false,
+                "win32",
+                "x64",
+                None,
+                Some(&hevc_available),
+                Some("nvenc")
+            )
+            .unwrap(),
+            vec!["libx265"]
+        );
+        assert_eq!(
+            resolve_encoders_with_preference(
+                "hevc",
+                true,
+                "win32",
+                "x64",
+                None,
+                Some(&hevc_available),
+                Some("amf")
+            )
+            .unwrap(),
+            vec!["hevc_amf", "libx265"]
+        );
+        assert_eq!(
+            resolve_encoders_with_preference(
+                "hevc",
+                false,
+                "win32",
+                "x64",
+                None,
+                Some(&hevc_available),
+                Some("cpu")
+            )
+            .unwrap(),
+            vec!["libx265"]
+        );
+        let no_libx265 = set(&["hevc_amf"]);
+        assert_eq!(
+            resolve_encoders_with_preference(
+                "hevc",
+                false,
+                "win32",
+                "x64",
+                None,
+                Some(&no_libx265),
+                Some("cpu")
+            )
+            .unwrap_err()
+            .code,
+            "DOWNLOAD_CODEC_UNSUPPORTED"
+        );
+        // Probe-failure candidates honor explicit auto/preferences.
+        assert_eq!(
+            resolve_encoders_with_preference(
+                "hevc",
+                true,
+                "linux",
+                "x64",
+                None,
+                None,
+                Some("auto")
+            )
+            .unwrap(),
+            vec!["hevc_nvenc", "hevc_vaapi", "hevc_qsv", "libx265"]
+        );
+        assert_eq!(
+            resolve_encoders_with_preference(
+                "hevc",
+                true,
+                "linux",
+                "x64",
+                None,
+                None,
+                Some("vaapi")
+            )
+            .unwrap(),
+            vec!["hevc_vaapi", "libx265"]
+        );
+    }
+
+    #[test]
+    fn transcode_and_bytevc2_honor_download_encoder_and_prefix_args() {
+        let _serial = serial_guard();
+        let dir = std::env::temp_dir().join(format!(
+            "hg-transcode-pref-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("out.mp4");
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Vec<String>>::new()));
+        let calls_ref = calls.clone();
+        let output_ref = output.clone();
+        let opts = DownloadTranscodeOptions {
+            executable: Some("ffmpeg".into()),
+            input: "/in.mp4".into(),
+            output: output.to_string_lossy().to_string(),
+            target_codec: "h264".into(),
+            duration: 60.0,
+            fast_conversion: false,
+            platform: "linux".into(),
+            arch: "x64".into(),
+            hardware_encoder: Some("h264_vaapi".into()),
+            download_encoder: Some("auto".into()),
+            check_output: None,
+            remove_output: None,
+        };
+        let result = transcode_download_codec_with(
+            &opts,
+            move |_e, args| {
+                calls_ref.borrow_mut().push(args.to_vec());
+                std::fs::write(&output_ref, vec![0u8; 10]).unwrap();
+                Ok(RunResult {
+                    code: 0,
+                    stdout: "out_time_us=60000000\n".into(),
+                    stderr: String::new(),
+                })
+            },
+            None,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(result.encoder, "h264_vaapi");
+        assert!(result.is_hardware);
+        assert_eq!(result.encoder_label, "Linux VAAPI");
+        assert!(!result.requested_specific_gpu);
+        assert_eq!(result.hardware_fallback_reason, None);
+        let recorded = calls.borrow();
+        let vaapi_call = recorded
+            .iter()
+            .find(|args| args.contains(&"h264_vaapi".to_string()))
+            .unwrap();
+        let device = vaapi_call
+            .iter()
+            .position(|a| a == "-vaapi_device")
+            .unwrap();
+        let input = vaapi_call.iter().position(|a| a == "-i").unwrap();
+        assert!(device < input);
+        let threads_index = vaapi_call.iter().position(|a| a == "-threads:v").unwrap();
+        assert_eq!(vaapi_call[threads_index + 1], "4");
+        drop(recorded);
+        // CPU preference overrides hardware even with fast conversion enabled.
+        calls.borrow_mut().clear();
+        let cpu_opts = DownloadTranscodeOptions {
+            fast_conversion: true,
+            hardware_encoder: Some("h264_nvenc".into()),
+            download_encoder: Some("cpu".into()),
+            ..opts.clone()
+        };
+        let calls_ref = calls.clone();
+        let output_ref = output.clone();
+        let cpu_result = transcode_download_codec_with(
+            &cpu_opts,
+            move |_e, args| {
+                calls_ref.borrow_mut().push(args.to_vec());
+                std::fs::write(&output_ref, vec![0u8; 10]).unwrap();
+                Ok(RunResult {
+                    code: 0,
+                    stdout: "out_time_us=60000000\n".into(),
+                    stderr: String::new(),
+                })
+            },
+            None,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(cpu_result.encoder, "libx264");
+        assert!(!cpu_result.is_hardware);
+        assert_eq!(cpu_result.encoder_label, "CPU");
+        let cpu_call = calls.borrow()[0].clone();
+        assert!(!cpu_call.iter().any(|a| a == "-vaapi_device"));
+        let threads_index = cpu_call.iter().position(|a| a == "-threads:v").unwrap();
+        assert_eq!(cpu_call[threads_index + 1], "2");
+
+        // ByteVC2 generic conversion respects force CPU and preferred hardware.
+        let bytevc2_opts = Bytevc2ConvertOptions {
+            executable: Some("librempeg".into()),
+            input: "/in.mp4".into(),
+            output: output.to_string_lossy().to_string(),
+            content_key: Some("a".repeat(32)),
+            duration: 60.0,
+            max_bytes: Some(1000.0),
+            fast_conversion: true,
+            platform: "linux".into(),
+            arch: "x64".into(),
+            hardware_encoder: Some("h264_vaapi".into()),
+            download_encoder: Some("vaapi".into()),
+        };
+        calls.borrow_mut().clear();
+        let calls_ref = calls.clone();
+        let output_ref = output.clone();
+        let bytevc2_result = convert_bytevc2_with(
+            &bytevc2_opts,
+            move |_e, args| {
+                calls_ref.borrow_mut().push(args.to_vec());
+                std::fs::write(&output_ref, vec![0u8; 10]).unwrap();
+                Ok(RunResult {
+                    code: 0,
+                    stdout: "out_time_us=60000000\n".into(),
+                    stderr: String::new(),
+                })
+            },
+            None,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(bytevc2_result.encoder, "h264_vaapi");
+        assert!(bytevc2_result.is_hardware);
+        assert_eq!(bytevc2_result.encoder_label, "Linux VAAPI");
+        let byte_calls = calls.borrow();
+        let byte_call = byte_calls
+            .iter()
+            .find(|args| args.contains(&"h264_vaapi".to_string()))
+            .unwrap();
+        let device = byte_call.iter().position(|a| a == "-vaapi_device").unwrap();
+        let decryption = byte_call
+            .iter()
+            .position(|a| a == "-decryption_key")
+            .unwrap();
+        assert!(device < decryption);
+        drop(byte_calls);
+        calls.borrow_mut().clear();
+        let cpu_bytevc2 = Bytevc2ConvertOptions {
+            download_encoder: Some("cpu".into()),
+            hardware_encoder: Some("h264_nvenc".into()),
+            ..bytevc2_opts.clone()
+        };
+        let calls_ref = calls.clone();
+        let output_ref = output.clone();
+        let cpu_bytevc2_result = convert_bytevc2_with(
+            &cpu_bytevc2,
+            move |_e, args| {
+                calls_ref.borrow_mut().push(args.to_vec());
+                std::fs::write(&output_ref, vec![0u8; 10]).unwrap();
+                Ok(RunResult {
+                    code: 0,
+                    stdout: "out_time_us=60000000\n".into(),
+                    stderr: String::new(),
+                })
+            },
+            None,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(cpu_bytevc2_result.encoder, "libx264");
+        assert!(!cpu_bytevc2_result.is_hardware);
+        assert_eq!(cpu_bytevc2_result.decoder_threads, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

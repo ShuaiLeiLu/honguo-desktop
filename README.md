@@ -10,7 +10,7 @@
 
 <p align="center">
   Refactored from the original Electron + React edition into a native Rust workspace (<code>egui/eframe</code> + bundled SQLite).<br>
-  Zero Node.js / Electron runtime dependencies · Full v10.1.0 feature parity · Automatic legacy data migration.
+  Zero Node.js / Electron runtime dependencies · Full v10.2.4 feature parity · Automatic legacy data migration.
 </p>
 
 <p align="center">
@@ -20,10 +20,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ShuaiLeiLu/honguo-desktop/releases/latest"><img alt="Version 10.1.0" src="https://img.shields.io/badge/version-v10.1.0-c8383d?style=flat-square"></a>
+  <a href="https://github.com/ShuaiLeiLu/honguo-desktop/releases/latest"><img alt="Version 10.2.4" src="https://img.shields.io/badge/version-v10.2.4-c8383d?style=flat-square"></a>
   <img alt="Pure Rust" src="https://img.shields.io/badge/built_with-Rust_%2B_egui-dea584?style=flat-square&logo=rust&logoColor=white">
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-macOS_arm64%2Fx64_%C2%B7_Win_x64_%C2%B7_Linux_x64-55746b?style=flat-square">
-  <img alt="Workspace Tests" src="https://img.shields.io/badge/tests-656_passing-2f6f62?style=flat-square">
+  <img alt="Workspace Tests" src="https://img.shields.io/badge/tests-712_passing-2f6f62?style=flat-square">
   <a href="LICENSE"><img alt="GPL-3.0 License" src="https://img.shields.io/badge/license-GPL--3.0-555555?style=flat-square"></a>
 </p>
 
@@ -49,7 +49,7 @@
 > [!NOTE]
 > **Refactored from the Original Edition**
 >
-> This project is a **full pure-Rust rewrite refactored from the original Electron + React + Node.js edition of [`jackotom/hongguo-drama`](https://github.com/jackotom/hongguo-drama)** (synchronized through **v10.1.0**).
+> This project is a **full pure-Rust rewrite refactored from the original Electron + React + Node.js edition of [`jackotom/hongguo-drama`](https://github.com/jackotom/hongguo-drama)** (synchronized through **v10.2.4**).
 >
 > - **100% Feature & Behavior Parity**: All 118 original desktop capabilities, multi-source protocols, account sync flows, and operational workflows are re-implemented in Rust under [`rust/`](rust/).
 > - **Seamless Upgrade**: Existing Electron users keep their settings, SQLite database (`hongguo.db`), watch history, download tasks, and session files via automatic lossless one-time migration without touching the original files.
@@ -62,9 +62,9 @@
 | Area | Highlights |
 |---|---|
 | **Unified Discovery & Custom Sources** | Search Hongguo, Xifan, Hema, and custom sources in one interface; browse categories, charts, search suggestions, share-link / 19-digit ID resolution, prequel/sequel lookup, and batch import/export of custom sources (including Apple CMS V10 XML & HLS). |
-| **Native Streaming & Immersive Mode** | Multi-node edge racing across 26 device profiles, progressive 512 MB LRU media cache, low-latency streaming PCM audio fallback, background-thread CPU sharpen & Anime4K 2×, 0.25×–4× playback speed, per-drama skip intro/outro, official PNG danmaku emojis, lights-off mode, 5 vertical fit modes (including ambient blur), and an immersive right-side **Details & Reviews / Comments** drawer. |
-| **Optional Hongguo Account Sync** | QR code (auto-polling), SMS (+MFA), and isolated auto-capturing Web Login window; cloud watch progress & history sync (with anti-resurrection filtering and verified single/batch cloud history deletion), official bookmark folders, likes, reservations, messages, comments, danmaku, and creator follows. |
-| **Multi-Threaded Download & Merge** | Chunked HTTP Range concurrent downloads with CDN failover, quality selection, configurable 1–8 concurrent codec unification (`H.264` / `HEVC` / `Auto`) with FFmpeg encoder detection, toolbar codec toggle, offline danmaku/comment sidecars, broken-link relink, NAS export, and smart fast / compatible full-series MP4 merging. |
+| **Native Streaming & Immersive Mode** | Multi-node edge racing across 26 device profiles, progressive 512 MB LRU media cache, low-latency streaming PCM audio fallback, background-thread CPU sharpen & Anime4K 2×, **multi-episode grouping ("多集合一") & continuous group-movie playback**, 0.25×–4× playback speed, per-drama skip intro/outro, official PNG danmaku emojis, lights-off mode, 5 vertical fit modes (including ambient blur), stealth mini-window on both Player & Immersive pages, and an immersive right-side **Details & Reviews / Comments** drawer. |
+| **Optional Hongguo Account Sync** | QR code (auto-polling), SMS (+MFA), and isolated auto-capturing Web Login window; automatic App profile nickname enrichment; cloud watch progress & history upsert/sync (with anti-resurrection filtering and verified single/batch cloud history deletion), official bookmark folders, likes, reservations, messages, comments, danmaku, and creator follows. |
+| **Multi-Threaded Download & Merge** | Chunked HTTP Range concurrent downloads with CDN failover & post-processing backpressure, quality selection, configurable 1–8 concurrent codec unification (`H.264` / `HEVC` / `Auto`) with **GPU hardware acceleration & encoder detection** (`NVENC` / `AMF` / `QSV` / `MediaFoundation` / `VideoToolbox` / `VAAPI` + CPU fallback), standalone & synced danmaku export (with live progress, pause/resume/cancel, and folder open), broken-link relink, NAS export, and smart fast / GPU-accelerated compatible full-series MP4 merging. |
 | **Cross-Platform Desktop Integration** | Independent always-on-top OS Picture-in-Picture window, landscape/portrait layouts, window opacity & mouse click-through, native global Boss Key & passthrough hotkeys (Linux X11 / Windows `RegisterHotKey` / macOS Carbon), native system tray icon (AppIndicator / Win32 / NSStatusBar), single-instance lock, stealth mini-window, keep-awake, PNG screenshots, and one-click Playback Diagnostics. |
 | **Trilingual UI & Updates** | Auto-follows system locale (**Simplified Chinese / Traditional Chinese / English**) with cached dynamic translation (`hg-core::i18n`), plus in-app update checks with official mirror (`jaoktom.cv`) and GitHub Release downloads, including macOS unsigned self-replace and Windows portable replacement. |
 

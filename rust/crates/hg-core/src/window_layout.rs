@@ -227,8 +227,8 @@ pub fn restore_main_window_bounds(
         y: fitted.y,
         width: fitted.width,
         height: fitted.height,
-        min_width: if layout == "portrait" { 420 } else { 900 }.min(fitted.width),
-        min_height: if layout == "portrait" { 560 } else { 620 }.min(fitted.height),
+        min_width: if layout == "portrait" { 340 } else { 640 }.min(fitted.width),
+        min_height: if layout == "portrait" { 480 } else { 440 }.min(fitted.height),
     })
 }
 
@@ -328,8 +328,8 @@ mod tests {
         });
         let restored = restore_main_window_bounds(Some(&saved), &displays).unwrap();
         assert_eq!(restored.layout, "portrait");
-        assert_eq!(restored.min_width, 420);
-        assert_eq!(restored.min_height, 560);
+        assert_eq!(restored.min_width, 340);
+        assert_eq!(restored.min_height, 480);
 
         let old =
             serde_json::json!({"schemaVersion": 1, "bounds": saved["bounds"], "displayId": 7});

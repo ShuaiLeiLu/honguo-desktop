@@ -3,7 +3,7 @@
 
 use crate::desktop::normalize_passthrough_key;
 use crate::download_codec::{
-    normalize_download_codec, normalize_max_concurrent_transcodes,
+    normalize_download_codec, normalize_download_encoder, normalize_max_concurrent_transcodes,
     DEFAULT_MAX_CONCURRENT_TRANSCODES,
 };
 use crate::proxy::{ProxyConfig, ResolvedProxy};
@@ -15,13 +15,14 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
-pub const SETTINGS_KEYS: [&str; 38] = [
+pub const SETTINGS_KEYS: [&str; 39] = [
     "root",
     "name_format",
     "max_concurrent",
     "max_concurrent_transcode",
     "download_quality",
     "download_codec",
+    "download_encoder",
     "download_allow_lower_quality",
     "download_metadata",
     "export_text",
@@ -131,6 +132,7 @@ pub fn default_settings(root: &str, is_preview: bool) -> Value {
         "ui_zoom": 1,
         "download_quality": "auto",
         "download_codec": "h264",
+        "download_encoder": "auto",
         "download_allow_lower_quality": true,
         "download_metadata": false,
         "custom_sources": [],
@@ -196,6 +198,10 @@ pub fn get_current_settings(
     let codec = normalize_download_codec(merged.get("download_codec").and_then(Value::as_str))
         .unwrap_or_else(|_| "h264".to_string());
     merged.insert("download_codec".to_string(), Value::String(codec));
+    let encoder =
+        normalize_download_encoder(merged.get("download_encoder").and_then(Value::as_str))
+            .unwrap_or_else(|_| "auto".to_string());
+    merged.insert("download_encoder".to_string(), Value::String(encoder));
     let max_concurrent = match merged.get("max_concurrent") {
         Some(Value::Number(n)) => n.as_f64().map(|v| v as i64),
         Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
@@ -296,6 +302,16 @@ pub fn apply_editable_settings(
     if let Some(value) = source.get("max_concurrent_transcode") {
         let normalized = normalize_max_concurrent_transcodes(Some(value));
         merged.insert("max_concurrent_transcode".to_string(), json!(normalized));
+    }
+    if let Some(value) = source.get("download_encoder") {
+        let normalized = match value {
+            Value::Null => "auto".to_string(),
+            Value::String(text) => normalize_download_encoder(Some(text))?,
+            _ => {
+                return Err("下载编码器设置无效，请选择自动、显卡加速或仅 CPU".to_string());
+            }
+        };
+        merged.insert("download_encoder".to_string(), Value::String(normalized));
     }
     if let Some(value) = source.get("mouse_passthrough_key") {
         let normalized = normalize_passthrough_key(value.as_str(), platform)?;
@@ -450,6 +466,7 @@ mod tests {
         assert_eq!(defaults["max_concurrent"], 3);
         assert_eq!(defaults["max_concurrent_transcode"], 1);
         assert_eq!(defaults["download_codec"], "h264");
+        assert_eq!(defaults["download_encoder"], "auto");
         assert_eq!(
             defaults["stealth_wake_region"],
             json!({"x": 0, "y": 0, "width": 1, "height": 1})
@@ -465,6 +482,7 @@ mod tests {
                 "max_concurrent": 99,
                 "max_concurrent_transcode": "99",
                 "download_codec": "bad",
+                "download_encoder": "bad",
                 "fast_conversion": "yes",
                 "stealth_wake_region": {"x": -1, "y": 0, "width": 1, "height": 1},
                 "proxy_host": "http://u:p@proxy.example:8080"
@@ -476,6 +494,21 @@ mod tests {
         assert_eq!(merged["max_concurrent"], 3);
         assert_eq!(merged["max_concurrent_transcode"], 1);
         assert_eq!(merged["download_codec"], "h264");
+        assert_eq!(merged["download_encoder"], "auto");
+        let valid_encoder = get_current_settings(
+            Some(&json!({"download_encoder": " NVENC "})),
+            "/downloads",
+            false,
+            &config,
+        );
+        assert_eq!(valid_encoder["download_encoder"], "nvenc");
+        for invalid in [
+            json!({"download_encoder": "gpu"}),
+            json!({"download_encoder": 7}),
+        ] {
+            let fallback = get_current_settings(Some(&invalid), "/downloads", false, &config);
+            assert_eq!(fallback["download_encoder"], "auto", "{invalid}");
+        }
         let normalized_transcode = get_current_settings(
             Some(&json!({"max_concurrent_transcode": "5"})),
             "/downloads",
@@ -565,6 +598,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(invalid_transcode["max_concurrent_transcode"], 1);
+
+        let with_encoder = apply_editable_settings(
+            &current,
+            Some(&json!({"download_encoder": " VideoToolbox "})),
+            &config,
+            "linux",
+        )
+        .unwrap();
+        assert_eq!(with_encoder["download_encoder"], "videotoolbox");
+        for auto_value in [json!(null), json!("")] {
+            let auto_encoder = apply_editable_settings(
+                &current,
+                Some(&json!({"download_encoder": auto_value})),
+                &config,
+                "linux",
+            )
+            .unwrap();
+            assert_eq!(auto_encoder["download_encoder"], "auto");
+        }
+        for invalid in [
+            json!({"download_encoder": "gpu"}),
+            json!({"download_encoder": 5}),
+            json!({"download_encoder": true}),
+        ] {
+            assert_eq!(
+                apply_editable_settings(&current, Some(&invalid), &config, "linux").unwrap_err(),
+                "下载编码器设置无效，请选择自动、显卡加速或仅 CPU"
+            );
+        }
 
         let cleared = apply_editable_settings(
             &current,

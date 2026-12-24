@@ -244,7 +244,7 @@ impl StealthController {
         let area = self.shared.screen.display_nearest_point_work_area(cursor);
         let width = 400_i64.min(area.width);
         let height = 600_i64.min(area.height);
-        active.set_minimum_size(300.min(width), 360.min(height));
+        active.set_minimum_size(260.min(width), 320.min(height));
         let half_width = (width as f64 / 2.0).round() as i64;
         let x = area
             .x
@@ -632,6 +632,7 @@ mod tests {
         assert_eq!(bounds.height, 600);
         assert_eq!(bounds.x, 400);
         assert_eq!(bounds.y, 140);
+        assert_eq!(*window.minimum.lock().unwrap(), (260, 320));
         controller.tick();
         assert_eq!(*window.opacity.lock().unwrap(), 1.0);
         *screen.cursor.lock().unwrap() = ScreenPoint { x: 0.0, y: 0.0 };

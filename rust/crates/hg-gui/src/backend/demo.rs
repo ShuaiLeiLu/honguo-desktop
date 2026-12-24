@@ -2,6 +2,7 @@
 
 #![cfg(test)]
 
+use crate::live_runtime::arg_first_str;
 use crate::util::{
     as_i64_value, data_dir, jarr, jbool, ji64, jstr, jstr_at, jstr_list, now_ms, platform,
     truncate_chars,
@@ -729,6 +730,10 @@ pub struct DemoState {
     pub scan_downloads_result: Value,
     pub last_nas_export: Value,
     pub last_custom_plan: Option<Value>,
+    pub text_exports: HashMap<String, Value>,
+    pub group_movies: HashMap<String, Value>,
+    pub recent_export_dirs: Vec<PathBuf>,
+    pub hardware_detect_cache: Option<Value>,
 }
 
 impl DemoState {
@@ -803,7 +808,7 @@ impl DemoState {
             "defaultDisabled": [],
         });
         let update = json!({
-            "currentVersion": "10.1.0",
+            "currentVersion": "10.2.4",
             "downloadPageUrl": hg_core::update::DOWNLOAD_PAGE_URL,
             "hasUpdate": false,
             "version": "",
@@ -872,12 +877,495 @@ impl DemoState {
             scan_downloads_result: json!({"success": true, "scanned": 0, "added": 0, "updated": 0}),
             last_nas_export: json!({}),
             last_custom_plan: None,
+            text_exports: HashMap::new(),
+            group_movies: HashMap::new(),
+            recent_export_dirs: Vec::new(),
+            hardware_detect_cache: None,
         }
     }
 
     fn log(&mut self, entry: impl Into<String>) {
         self.actions.push(entry.into());
     }
+}
+
+fn demo_is_hongguo_id(sid: &str) -> bool {
+    let trimmed = sid.trim();
+    (6..=30).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn demo_kinds_requested(kinds: &Value) -> bool {
+    ["danmaku", "comments", "reviews"]
+        .iter()
+        .any(|key| kinds.get(*key).and_then(Value::as_bool) == Some(true))
+}
+
+fn demo_series_episodes(series: &Value) -> Vec<Value> {
+    let sid = jstr(series, "series_id");
+    let total = ji64(series, "total", 0).max(0);
+    (1..=total)
+        .map(|index| {
+            json!({
+                "vid": format!("{sid}-{index}"),
+                "vid_index": index,
+                "title": "",
+                "series_id": sid,
+                "series_title": jstr(series, "series_title"),
+                "cover": jstr(series, "cover"),
+                "locked": false,
+                "downloaded": false,
+                "duration": 0,
+            })
+        })
+        .collect()
+}
+
+fn demo_submit_episodes(
+    state: &mut DemoState,
+    sid: &str,
+    title: &str,
+    episodes: &[Value],
+    quality: &str,
+) -> usize {
+    let root = {
+        let value = jstr(&state.settings, "root");
+        if value.trim().is_empty() {
+            data_dir().join("downloads").display().to_string()
+        } else {
+            value
+        }
+    };
+    let quality = if quality.trim().is_empty() {
+        "auto"
+    } else {
+        quality
+    };
+    let clean_title = {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            "红果短剧"
+        } else {
+            trimmed
+        }
+    };
+    let mut added = 0usize;
+    for ep in episodes {
+        let vid = jstr(ep, "vid");
+        let vid_index = ji64(ep, "vid_index", 0);
+        if vid.is_empty() || vid_index <= 0 {
+            continue;
+        }
+        let exists = state.tasks.iter().any(|task| {
+            let task_sid = task
+                .get("hongguoInfo")
+                .and_then(|info| info.get("series_id"))
+                .map(crate::util::value_id)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| jstr(task, "series_id"));
+            let task_index = task
+                .get("hongguoInfo")
+                .and_then(|info| info.get("vid_index"))
+                .map(as_i64_value)
+                .unwrap_or_else(|| ji64(task, "vid_index", 0));
+            task_sid == sid
+                && task_index == vid_index
+                && matches!(
+                    jstr(task, "status").as_str(),
+                    "completed" | "downloading" | "queued" | "pending"
+                )
+        });
+        if exists {
+            continue;
+        }
+        let idx = state.tasks.len() + 1;
+        let total_bytes = 35_000_000.0 + vid_index as f64 * 500_000.0;
+        let filename = format!("{clean_title} 第{vid_index:03}集.mp4");
+        let file = format!("{root}/红果短剧/{clean_title}/{filename}");
+        state.tasks.push(json!({
+            "id": format!("demo-task-new-{}", idx),
+            "series_id": sid,
+            "series_title": clean_title,
+            "title": format!("{clean_title} · 第{vid_index}集"),
+            "filename": filename,
+            "cover": jstr(ep, "cover"),
+            "vid": vid,
+            "vid_index": vid_index,
+            "status": "queued",
+            "progress": 0,
+            "receivedBytes": 0,
+            "totalBytes": total_bytes,
+            "quality": quality,
+            "file": file,
+            "savePath": file,
+            "created_at": now_ms(),
+            "hongguoInfo": {
+                "vid": vid,
+                "series_id": sid,
+                "series_title": clean_title,
+                "vid_index": vid_index,
+                "ep_title": jstr(ep, "title"),
+            },
+            "export": {"danmaku": false, "comments": false, "reviews": false}
+        }));
+        added += 1;
+    }
+    added
+}
+
+fn demo_remember_export_directory(state: &mut DemoState, dir: &str) {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let path = PathBuf::from(trimmed);
+    state
+        .recent_export_dirs
+        .retain(|existing| existing != &path);
+    state.recent_export_dirs.push(path);
+    while state.recent_export_dirs.len() > 50 {
+        state.recent_export_dirs.remove(0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn demo_schedule_export(
+    state: &mut DemoState,
+    sid: &str,
+    title: &str,
+    episodes: &[Value],
+    kinds: &Value,
+    request_id: Option<&str>,
+    allow_without_tasks: bool,
+) -> Result<Option<String>, String> {
+    let sid = sid.trim();
+    if !demo_is_hongguo_id(sid) || !demo_kinds_requested(kinds) || episodes.is_empty() {
+        return Ok(None);
+    }
+    let clean_title = {
+        let trimmed = if title.trim().is_empty() {
+            "红果短剧"
+        } else {
+            title.trim()
+        };
+        let sanitized = hg_core::naming::sanitize_folder_name(trimmed);
+        if sanitized.is_empty() {
+            "红果短剧".to_string()
+        } else {
+            sanitized
+        }
+    };
+    let root = {
+        let value = jstr(&state.settings, "root");
+        if value.trim().is_empty() {
+            data_dir().join("downloads").display().to_string()
+        } else {
+            value
+        }
+    };
+    let mut directory = String::new();
+    for ep in episodes {
+        let vid = jstr(ep, "vid");
+        let idx = ji64(ep, "vid_index", 0);
+        let task = state.tasks.iter().find(|task| {
+            let task_sid = task
+                .get("hongguoInfo")
+                .and_then(|info| info.get("series_id"))
+                .map(crate::util::value_id)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| jstr(task, "series_id"));
+            let task_index = task
+                .get("hongguoInfo")
+                .and_then(|info| info.get("vid_index"))
+                .map(as_i64_value)
+                .unwrap_or_else(|| ji64(task, "vid_index", 0));
+            task_sid == sid && (jstr(task, "vid") == vid || task_index == idx)
+        });
+        if let Some(task) = task {
+            let path = {
+                let save = jstr(task, "savePath");
+                if save.is_empty() {
+                    jstr(task, "file")
+                } else {
+                    save
+                }
+            };
+            if let Some(parent) = Path::new(&path).parent() {
+                directory = parent.display().to_string();
+                break;
+            }
+        }
+    }
+    if directory.is_empty() {
+        directory = hg_download::cleanup::series_download_dir(&root, sid, &clean_title);
+        let _ = std::fs::create_dir_all(&directory);
+    }
+    demo_remember_export_directory(state, &directory);
+    let requested_id = request_id
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+        })
+        .map(ToString::to_string);
+    let active_exists = requested_id
+        .as_deref()
+        .and_then(|requested| state.text_exports.get(requested))
+        .map(|entry| jbool(entry, "active", true))
+        .unwrap_or(false);
+    let id = match requested_id {
+        Some(requested) if !active_exists => requested,
+        _ => hg_core::download_temp::uuid_v4(),
+    };
+    let vid_indexes: Vec<i64> = episodes
+        .iter()
+        .map(|episode| ji64(episode, "vid_index", 0))
+        .collect();
+    let zero = json!({
+        "ok": 0,
+        "fail": 0,
+        "skipped": 0,
+        "partial": 0,
+        "items": 0,
+        "empty": 0,
+        "unavailable": 0,
+    });
+    state.text_exports.insert(
+        id.clone(),
+        json!({
+            "active": true,
+            "status": "running",
+            "done": 0,
+            "total": episodes.len(),
+            "percent": 0,
+            "vidIndex": Value::Null,
+            "ok": 0,
+            "skipped": 0,
+            "fail": 0,
+            "items": 0,
+            "paused": false,
+            "directory": directory,
+            "cancelled": false,
+            "failed": false,
+            "error": "",
+            "danmaku": zero.clone(),
+            "comments": zero.clone(),
+            "reviews": zero,
+            "vidIndexes": vid_indexes,
+            "seriesId": sid,
+            "seriesTitle": clean_title,
+            "kinds": kinds,
+            "allowWithoutTasks": allow_without_tasks,
+        }),
+    );
+    Ok(Some(id))
+}
+
+fn demo_maybe_schedule_export(
+    state: &mut DemoState,
+    args: &Value,
+    sid: &str,
+    title: &str,
+    episodes: &[Value],
+    allow_without_tasks: bool,
+) -> Result<Option<String>, String> {
+    let Some(export) = args.get("export") else {
+        return Ok(None);
+    };
+    if export.is_null() || export.as_bool() == Some(false) {
+        return Ok(None);
+    }
+    let kinds = hg_core::settings::normalize_text_export_kinds(Some(export));
+    if !demo_kinds_requested(&kinds) {
+        return Ok(None);
+    }
+    let request_id = args
+        .get("requestId")
+        .or_else(|| args.get("request_id"))
+        .and_then(Value::as_str);
+    demo_schedule_export(
+        state,
+        sid,
+        title,
+        episodes,
+        &kinds,
+        request_id,
+        allow_without_tasks,
+    )
+}
+
+fn demo_text_export_status(state: &mut DemoState, request_id: &str) -> Value {
+    let Some(entry) = state.text_exports.get_mut(request_id) else {
+        return json!({
+            "success": false,
+            "error": "未找到弹幕导出任务",
+            "active": false,
+            "status": "error",
+        });
+    };
+    if jbool(entry, "active", false)
+        && !jbool(entry, "paused", false)
+        && !jbool(entry, "cancelled", false)
+    {
+        let total = ji64(entry, "total", 0).max(0);
+        let done = (ji64(entry, "done", 0) + 1).min(total.max(1));
+        let percent = if total > 0 {
+            (done * 100 / total).min(100)
+        } else {
+            100
+        };
+        let vid_index = entry
+            .get("vidIndexes")
+            .and_then(Value::as_array)
+            .and_then(|indexes| indexes.get(done.saturating_sub(1) as usize))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("done".into(), json!(done));
+            obj.insert("percent".into(), json!(percent));
+            obj.insert("vidIndex".into(), vid_index);
+            obj.insert("ok".into(), json!(done));
+            obj.insert("items".into(), json!(done * 5));
+            if let Some(danmaku) = obj.get_mut("danmaku").and_then(Value::as_object_mut) {
+                danmaku.insert("ok".into(), json!(done));
+                danmaku.insert("items".into(), json!(done * 5));
+            }
+            if done >= total {
+                obj.insert("active".into(), json!(false));
+                obj.insert("status".into(), json!("done"));
+                obj.insert("percent".into(), json!(100));
+                obj.insert("paused".into(), json!(false));
+            }
+        }
+    }
+    json!({
+        "success": true,
+        "active": jbool(entry, "active", true),
+        "status": jstr(entry, "status"),
+        "done": ji64(entry, "done", 0),
+        "total": ji64(entry, "total", 0),
+        "percent": ji64(entry, "percent", 0),
+        "vidIndex": entry.get("vidIndex").cloned().unwrap_or(Value::Null),
+        "ok": ji64(entry, "ok", 0),
+        "skipped": ji64(entry, "skipped", 0),
+        "fail": ji64(entry, "fail", 0),
+        "items": ji64(entry, "items", 0),
+        "paused": jbool(entry, "paused", false),
+        "directory": jstr(entry, "directory"),
+        "cancelled": jbool(entry, "cancelled", false),
+        "failed": jbool(entry, "failed", false),
+        "error": jstr(entry, "error"),
+        "danmaku": entry.get("danmaku").cloned().unwrap_or_else(|| json!({})),
+        "comments": entry.get("comments").cloned().unwrap_or_else(|| json!({})),
+        "reviews": entry.get("reviews").cloned().unwrap_or_else(|| json!({})),
+    })
+}
+
+fn demo_pause_text_export(state: &mut DemoState, request_id: &str) -> Value {
+    let Some(entry) = state.text_exports.get_mut(request_id) else {
+        return json!({"success": false, "error": "当前没有进行中的弹幕导出任务"});
+    };
+    if !jbool(entry, "active", false)
+        || jbool(entry, "cancelled", false)
+        || jbool(entry, "failed", false)
+    {
+        return json!({"success": false, "error": "当前没有进行中的弹幕导出任务"});
+    }
+    if let Some(obj) = entry.as_object_mut() {
+        obj.insert("paused".into(), json!(true));
+        obj.insert("status".into(), json!("paused"));
+    }
+    json!({"success": true, "paused": true})
+}
+
+fn demo_resume_text_export(state: &mut DemoState, request_id: &str) -> Value {
+    let Some(entry) = state.text_exports.get_mut(request_id) else {
+        return json!({"success": false, "error": "当前没有可继续的弹幕导出任务"});
+    };
+    if !jbool(entry, "active", false)
+        || jbool(entry, "cancelled", false)
+        || jbool(entry, "failed", false)
+    {
+        return json!({"success": false, "error": "当前没有可继续的弹幕导出任务"});
+    }
+    if let Some(obj) = entry.as_object_mut() {
+        obj.insert("paused".into(), json!(false));
+        obj.insert("status".into(), json!("running"));
+    }
+    json!({"success": true, "paused": false})
+}
+
+fn demo_cancel_text_export(state: &mut DemoState, request_id: &str) -> Value {
+    let Some(entry) = state.text_exports.get_mut(request_id) else {
+        return json!({"success": false, "error": "当前没有可取消的弹幕导出任务"});
+    };
+    if !jbool(entry, "active", false)
+        || jbool(entry, "cancelled", false)
+        || jbool(entry, "failed", false)
+    {
+        return json!({"success": false, "error": "当前没有可取消的弹幕导出任务"});
+    }
+    if let Some(obj) = entry.as_object_mut() {
+        obj.insert("active".into(), json!(false));
+        obj.insert("cancelled".into(), json!(true));
+        obj.insert("paused".into(), json!(false));
+        obj.insert("status".into(), json!("cancelled"));
+    }
+    json!({"success": true, "cancelled": true})
+}
+
+fn demo_hardware_detection() -> Value {
+    let plat = platform();
+    let families: Vec<(&str, &str)> = match plat {
+        "macos" | "darwin" => vec![("videotoolbox", "Apple VideoToolbox")],
+        "windows" | "win32" => vec![
+            ("nvenc", "NVIDIA NVENC"),
+            ("amf", "AMD AMF"),
+            ("qsv", "Intel QSV"),
+            ("mf", "Windows MediaFoundation"),
+        ],
+        _ => vec![
+            ("nvenc", "NVIDIA NVENC"),
+            ("vaapi", "Linux VAAPI"),
+            ("qsv", "Intel QSV"),
+            ("amf", "AMD AMF"),
+        ],
+    };
+    let first = families[0].0;
+    let recommended_h264 = format!("h264_{first}");
+    let recommended_hevc = format!("hevc_{first}");
+    let compiled_h264: Vec<String> = families
+        .iter()
+        .map(|(id, _)| format!("h264_{id}"))
+        .collect();
+    let compiled_hevc: Vec<String> = families
+        .iter()
+        .map(|(id, _)| format!("hevc_{id}"))
+        .collect();
+    let encoders: Vec<Value> = families
+        .iter()
+        .map(|(id, label)| {
+            let available = *id == first;
+            json!({
+                "id": id,
+                "label": label,
+                "compiledH264": true,
+                "compiledHevc": true,
+                "h264": available,
+                "hevc": available,
+            })
+        })
+        .collect();
+    json!({
+        "success": true,
+        "platform": plat,
+        "ffmpegAvailable": true,
+        "compiled": {"h264": compiled_h264, "hevc": compiled_hevc},
+        "available": {"h264": [recommended_h264], "hevc": [recommended_hevc]},
+        "hasLibx264": true,
+        "hasLibx265": true,
+        "recommendedH264": recommended_h264,
+        "recommendedHevc": recommended_hevc,
+        "encoders": encoders,
+    })
 }
 
 fn demo_library_value(registry: &[Value], now: i64) -> Value {
@@ -1017,7 +1505,7 @@ impl Backend for DemoBackend {
     fn app_info(&self) -> Value {
         let state = self.state();
         json!({
-            "version": "10.1.0",
+            "version": "10.2.4",
             "appName": "红果短剧",
             "brand": "红果短剧",
             "preview": false,
@@ -1691,11 +2179,22 @@ impl Backend for DemoBackend {
                     hg_core::download_codec::normalize_max_concurrent_transcodes(
                         state.settings.get("max_concurrent_transcode"),
                     );
+                let download_encoder = hg_core::download_codec::normalize_download_encoder(
+                    state
+                        .settings
+                        .get("download_encoder")
+                        .and_then(Value::as_str),
+                )
+                .unwrap_or_else(|_| "auto".to_string());
                 json!({
                     "success": true,
                     "active": active, "queued": queued, "completed": completed, "failed": failed,
                     "maxConcurrent": max_concurrent,
                     "maxConcurrentTranscode": max_concurrent_transcode,
+                    "maxPostProcessing": hg_download::queue::max_post_processing_tasks(
+                        max_concurrent_transcode.max(1) as usize
+                    ),
+                    "downloadEncoder": download_encoder,
                     "postProcessing": 0, "cooldownUntil": 0
                 })
             }
@@ -1707,6 +2206,391 @@ impl Backend for DemoBackend {
                     .map(|t| jstr(t, "id"))
                     .collect();
                 json!({"success": true, "ids": ids})
+            }
+            "open_export_folder" => {
+                let dir_path = arg_first_str(args, "dirPath", "dir_path");
+                let root = {
+                    let value = jstr(&state.settings, "root");
+                    if value.trim().is_empty() {
+                        data_dir().join("downloads").display().to_string()
+                    } else {
+                        value
+                    }
+                };
+                match hg_desktop::shell::validate_export_folder(
+                    &dir_path,
+                    Path::new(&root),
+                    &state.recent_export_dirs,
+                ) {
+                    Ok(resolved) => {
+                        json!({"success": true, "directory": resolved.display().to_string()})
+                    }
+                    Err(err) => {
+                        let trimmed = dir_path.trim();
+                        let candidate = Path::new(trimmed);
+                        let known = !trimmed.is_empty()
+                            && !trimmed.contains('\0')
+                            && candidate.is_absolute()
+                            && state
+                                .recent_export_dirs
+                                .iter()
+                                .any(|existing| existing == candidate);
+                        if known {
+                            json!({"success": true, "directory": trimmed})
+                        } else {
+                            json!({"success": false, "error": err})
+                        }
+                    }
+                }
+            }
+            "export_danmaku_only" => {
+                let sid = arg_first_str(args, "seriesId", "series_id")
+                    .trim()
+                    .to_string();
+                if !demo_is_hongguo_id(&sid) {
+                    return json!({"success": false, "error": "仅红果来源支持单独下载弹幕"});
+                }
+                let entry = state
+                    .registry
+                    .iter()
+                    .find(|series| jstr(series, "series_id") == sid)
+                    .cloned();
+                let title = {
+                    let given = arg_first_str(args, "seriesTitle", "series_title");
+                    let from_entry = entry
+                        .as_ref()
+                        .map(|series| jstr(series, "series_title"))
+                        .unwrap_or_default();
+                    if !given.trim().is_empty() {
+                        given.trim().to_string()
+                    } else if !from_entry.trim().is_empty() {
+                        from_entry.trim().to_string()
+                    } else {
+                        "红果短剧".to_string()
+                    }
+                };
+                let entry_episodes = entry.as_ref().map(demo_series_episodes).unwrap_or_default();
+                let mut target_episodes: Vec<Value> = Vec::new();
+                if let Some(indexes) = args.get("vidIndexes").and_then(Value::as_array) {
+                    if !indexes.is_empty() {
+                        if entry_episodes.is_empty() {
+                            return json!({"success": false, "error": "未找到该剧档案，请先打开剧集"});
+                        }
+                        let wanted: HashSet<i64> = indexes
+                            .iter()
+                            .map(as_i64_value)
+                            .filter(|index| *index >= 1)
+                            .collect();
+                        target_episodes = entry_episodes
+                            .iter()
+                            .filter(|episode| {
+                                !jbool(episode, "locked", false)
+                                    && wanted.contains(&ji64(episode, "vid_index", 0))
+                            })
+                            .cloned()
+                            .collect();
+                    }
+                } else if let Some(raw_episodes) = args.get("episodes").and_then(Value::as_array) {
+                    let mut seen: HashSet<String> = HashSet::new();
+                    for raw in raw_episodes {
+                        if !raw.is_object() || jbool(raw, "locked", false) {
+                            continue;
+                        }
+                        let vid = jstr(raw, "vid").trim().to_string();
+                        let vid_index = raw.get("vid_index").map(as_i64_value).unwrap_or(0);
+                        let vid_ok = (1..=30).contains(&vid.len())
+                            && vid.bytes().all(|byte| byte.is_ascii_digit());
+                        if !vid_ok || vid_index < 1 || seen.contains(&vid) {
+                            continue;
+                        }
+                        seen.insert(vid.clone());
+                        let known = entry_episodes
+                            .iter()
+                            .find(|episode| jstr(episode, "vid") == vid)
+                            .cloned();
+                        match known {
+                            Some(episode) => target_episodes.push(episode),
+                            None => target_episodes.push(json!({
+                                "vid": vid,
+                                "vid_index": vid_index,
+                                "title": jstr(raw, "title"),
+                            })),
+                        }
+                    }
+                } else if !entry_episodes.is_empty() {
+                    target_episodes = entry_episodes
+                        .iter()
+                        .filter(|episode| !jbool(episode, "locked", false))
+                        .cloned()
+                        .collect();
+                }
+                if target_episodes.is_empty() {
+                    return json!({"success": false, "error": "没有可下载弹幕的分集"});
+                }
+                let kinds = json!({"danmaku": true, "comments": false, "reviews": false});
+                let request_id = args
+                    .get("requestId")
+                    .or_else(|| args.get("request_id"))
+                    .and_then(Value::as_str);
+                match demo_schedule_export(
+                    &mut state,
+                    &sid,
+                    &title,
+                    &target_episodes,
+                    &kinds,
+                    request_id,
+                    true,
+                ) {
+                    Ok(Some(id)) => json!({
+                        "success": true,
+                        "count": target_episodes.len(),
+                        "exportRequested": true,
+                        "requestId": id,
+                    }),
+                    Ok(None) => json!({"success": false, "error": "没有可下载弹幕的分集"}),
+                    Err(err) => json!({"success": false, "error": err}),
+                }
+            }
+            "text_export_status" => {
+                let id = arg_first_str(args, "requestId", "request_id");
+                demo_text_export_status(&mut state, &id)
+            }
+            "pause_text_export" => {
+                let id = arg_first_str(args, "requestId", "request_id");
+                demo_pause_text_export(&mut state, &id)
+            }
+            "resume_text_export" => {
+                let id = arg_first_str(args, "requestId", "request_id");
+                demo_resume_text_export(&mut state, &id)
+            }
+            "cancel_text_export" => {
+                let id = arg_first_str(args, "requestId", "request_id");
+                demo_cancel_text_export(&mut state, &id)
+            }
+            "download_single" => {
+                let sid = arg_first_str(args, "seriesId", "series_id");
+                let vid_index = args
+                    .get("vidIndex")
+                    .or_else(|| args.get("vid_index"))
+                    .map(as_i64_value)
+                    .unwrap_or(0);
+                let quality = {
+                    let value = jstr(args, "quality");
+                    if value.trim().is_empty() {
+                        "auto".to_string()
+                    } else {
+                        value
+                    }
+                };
+                let Some(entry) = state
+                    .registry
+                    .iter()
+                    .find(|series| jstr(series, "series_id") == sid)
+                    .cloned()
+                else {
+                    return json!({"success": false, "error": "未找到该剧档案，请先解析一次"});
+                };
+                let episodes = demo_series_episodes(&entry);
+                let Some(episode) = episodes
+                    .iter()
+                    .find(|episode| ji64(episode, "vid_index", 0) == vid_index)
+                    .cloned()
+                else {
+                    return json!({"success": false, "error": "未找到该集"});
+                };
+                let title = jstr(&entry, "series_title");
+                let count = demo_submit_episodes(
+                    &mut state,
+                    &sid,
+                    &title,
+                    std::slice::from_ref(&episode),
+                    &quality,
+                );
+                let mut out = json!({"success": true, "count": count});
+                match demo_maybe_schedule_export(&mut state, args, &sid, &title, &[episode], false)
+                {
+                    Ok(Some(id)) => {
+                        out["exportRequested"] = json!(true);
+                        out["requestId"] = json!(id);
+                    }
+                    Ok(None) => {}
+                    Err(err) => out["exportError"] = json!(err),
+                }
+                out
+            }
+            "download_following" => {
+                let sid = arg_first_str(args, "seriesId", "series_id");
+                let vid_index = args
+                    .get("vidIndex")
+                    .or_else(|| args.get("vid_index"))
+                    .map(as_i64_value)
+                    .unwrap_or(0);
+                if vid_index < 1 {
+                    return json!({"success": false, "error": "起始集数无效"});
+                }
+                let quality = {
+                    let value = jstr(args, "quality");
+                    if value.trim().is_empty() {
+                        "auto".to_string()
+                    } else {
+                        value
+                    }
+                };
+                let Some(entry) = state
+                    .registry
+                    .iter()
+                    .find(|series| jstr(series, "series_id") == sid)
+                    .cloned()
+                else {
+                    return json!({"success": false, "error": "未找到起始分集，请重新打开剧集"});
+                };
+                let all_episodes = demo_series_episodes(&entry);
+                if !all_episodes
+                    .iter()
+                    .any(|episode| ji64(episode, "vid_index", 0) == vid_index)
+                {
+                    return json!({"success": false, "error": "未找到起始分集，请重新打开剧集"});
+                }
+                let title = jstr(&entry, "series_title");
+                let episodes: Vec<Value> = all_episodes
+                    .iter()
+                    .filter(|episode| {
+                        let index = ji64(episode, "vid_index", 0);
+                        index >= vid_index
+                            && !jbool(episode, "locked", false)
+                            && !state.tasks.iter().any(|task| {
+                                let task_sid = task
+                                    .get("hongguoInfo")
+                                    .and_then(|info| info.get("series_id"))
+                                    .map(crate::util::value_id)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| jstr(task, "series_id"));
+                                let task_index = task
+                                    .get("hongguoInfo")
+                                    .and_then(|info| info.get("vid_index"))
+                                    .map(as_i64_value)
+                                    .unwrap_or_else(|| ji64(task, "vid_index", 0));
+                                task_sid == sid
+                                    && task_index == index
+                                    && matches!(
+                                        jstr(task, "status").as_str(),
+                                        "completed"
+                                            | "downloading"
+                                            | "queued"
+                                            | "pending"
+                                            | "retrying"
+                                    )
+                            })
+                    })
+                    .cloned()
+                    .collect();
+                let count = if episodes.is_empty() {
+                    0
+                } else {
+                    demo_submit_episodes(&mut state, &sid, &title, &episodes, &quality)
+                };
+                let export_episodes: Vec<Value> = all_episodes
+                    .iter()
+                    .filter(|episode| {
+                        ji64(episode, "vid_index", 0) >= vid_index
+                            && !jbool(episode, "locked", false)
+                    })
+                    .cloned()
+                    .collect();
+                let mut out = json!({"success": true, "count": count});
+                match demo_maybe_schedule_export(
+                    &mut state,
+                    args,
+                    &sid,
+                    &title,
+                    &export_episodes,
+                    true,
+                ) {
+                    Ok(Some(id)) => {
+                        out["exportRequested"] = json!(true);
+                        out["requestId"] = json!(id);
+                    }
+                    Ok(None) => {}
+                    Err(err) => out["exportError"] = json!(err),
+                }
+                out
+            }
+            "download_batch" => {
+                let sid = arg_first_str(args, "seriesId", "series_id");
+                let title = arg_first_str(args, "seriesTitle", "series_title");
+                let raw_episodes = jarr(args, "episodes");
+                if raw_episodes.is_empty() {
+                    return json!({"success": false, "error": "未选择集数"});
+                }
+                let mut episodes: Vec<Value> = Vec::new();
+                for raw in raw_episodes {
+                    if raw.is_number() || raw.is_string() {
+                        let index = as_i64_value(&raw);
+                        if index > 0 {
+                            episodes.push(json!({
+                                "vid": format!("{sid}-{index}"),
+                                "vid_index": index,
+                                "title": "",
+                            }));
+                        }
+                    } else if raw.is_object() {
+                        if jbool(&raw, "locked", false) {
+                            continue;
+                        }
+                        let index = raw.get("vid_index").map(as_i64_value).unwrap_or(0);
+                        if index <= 0 {
+                            continue;
+                        }
+                        let vid = {
+                            let value = jstr(&raw, "vid");
+                            if value.trim().is_empty() {
+                                format!("{sid}-{index}")
+                            } else {
+                                value
+                            }
+                        };
+                        let mut episode = raw.clone();
+                        episode["vid"] = json!(vid);
+                        episode["vid_index"] = json!(index);
+                        episodes.push(episode);
+                    }
+                }
+                if episodes.is_empty() {
+                    return json!({"success": false, "error": "未选择集数"});
+                }
+                let quality = {
+                    let value = jstr(args, "quality");
+                    if value.trim().is_empty() {
+                        "auto".to_string()
+                    } else {
+                        value
+                    }
+                };
+                let count = demo_submit_episodes(&mut state, &sid, &title, &episodes, &quality);
+                let requested = episodes.len();
+                let export_episodes = episodes.clone();
+                let mut out = json!({
+                    "success": true,
+                    "count": count,
+                    "requested": requested,
+                    "exportRequested": false,
+                });
+                match demo_maybe_schedule_export(
+                    &mut state,
+                    args,
+                    &sid,
+                    &title,
+                    &export_episodes,
+                    false,
+                ) {
+                    Ok(Some(id)) => {
+                        out["exportRequested"] = json!(true);
+                        out["requestId"] = json!(id);
+                    }
+                    Ok(None) => {}
+                    Err(err) => out["exportError"] = json!(err),
+                }
+                out
             }
             _ => json!({"success": false, "error": format!("未知下载操作：{op}")}),
         }
@@ -2776,16 +3660,16 @@ impl Backend for DemoBackend {
                     obj.insert("checking".into(), json!(false));
                     obj.insert("checked".into(), json!(true));
                     obj.insert("hasUpdate".into(), json!(true));
-                    obj.insert("version".into(), json!("10.1"));
+                    obj.insert("version".into(), json!("10.2.4"));
                     obj.insert(
                         "url".into(),
-                        json!("https://github.com/ShuaiLeiLu/honguo-desktop/releases/tag/v10.1.0"),
+                        json!("https://github.com/ShuaiLeiLu/honguo-desktop/releases/tag/v10.2.4"),
                     );
                     obj.insert("error".into(), json!(""));
                     obj.insert("supported".into(), json!(false));
                     obj.insert(
                         "message".into(),
-                        json!("发现新版本 v10.1（演示后端）。下载与安装由发布页完成。"),
+                        json!("发现新版本 v10.2.4（演示后端）。下载与安装由发布页完成。"),
                     );
                 }
                 state.log("update.check");
@@ -2960,6 +3844,23 @@ impl Backend for DemoBackend {
                     "totalProfiles": total,
                     "rotations": rotations,
                 })
+            }
+            "detect_hardware_encoders" => {
+                let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+                if !force {
+                    if let Some(mut cached) = state.hardware_detect_cache.clone() {
+                        if let Some(obj) = cached.as_object_mut() {
+                            obj.insert("cached".into(), json!(true));
+                            obj.insert("success".into(), json!(true));
+                        }
+                        return cached;
+                    }
+                }
+                let mut detection = demo_hardware_detection();
+                detection["cached"] = json!(false);
+                state.hardware_detect_cache = Some(detection.clone());
+                state.log("diagnostics.detect_hardware_encoders");
+                detection
             }
             "hevc_get" => json!({"success": true, "cache": state.hevc_cache}),
             "hevc_set" => {
@@ -3446,6 +4347,116 @@ impl Backend for DemoBackend {
                     Err(err) => json!({"success": false, "error": err}),
                 }
             }
+            "prepare_group_movie" => {
+                let request_id = arg_first_str(args, "requestId", "request_id");
+                let series_id = arg_first_str(args, "seriesId", "series_id");
+                let parts = jarr(args, "parts");
+                let request_ok = !request_id.is_empty()
+                    && request_id.len() <= 80
+                    && request_id
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-');
+                let series_ok = !series_id.is_empty()
+                    && series_id.len() <= 64
+                    && series_id.bytes().all(|byte| byte.is_ascii_digit());
+                if !request_ok || !series_ok || !(2..=24).contains(&parts.len()) {
+                    return json!({"success": false, "cancelled": false, "error": "合集参数无效"});
+                }
+                if state.group_movies.contains_key(&request_id)
+                    || state.group_movies.len() >= 3
+                    || state
+                        .group_movies
+                        .values()
+                        .any(|entry| !jbool(entry, "ready", false))
+                {
+                    return json!({"success": false, "cancelled": false, "error": "当前正在准备其他合集"});
+                }
+                let mut meta: Vec<(i64, String)> = Vec::new();
+                for part in &parts {
+                    let vid = jstr(part, "vid").trim().to_string();
+                    let index = part
+                        .get("index")
+                        .or_else(|| part.get("vid_index"))
+                        .map(as_i64_value)
+                        .unwrap_or(0);
+                    let vid_ok = !vid.is_empty()
+                        && vid.len() <= 30
+                        && vid
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-');
+                    if !vid_ok || index <= 0 {
+                        return json!({"success": false, "cancelled": false, "error": "合集分集信息无效"});
+                    }
+                    let available = state.tasks.iter().any(|task| {
+                        let task_sid = task
+                            .get("hongguoInfo")
+                            .and_then(|info| info.get("series_id"))
+                            .map(crate::util::value_id)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| jstr(task, "series_id"));
+                        let task_vid = task
+                            .get("hongguoInfo")
+                            .and_then(|info| info.get("vid"))
+                            .map(crate::util::value_id)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| jstr(task, "vid"));
+                        let task_index = task
+                            .get("hongguoInfo")
+                            .and_then(|info| info.get("vid_index"))
+                            .map(as_i64_value)
+                            .unwrap_or_else(|| ji64(task, "vid_index", 0));
+                        jstr(task, "status") == "completed"
+                            && task_sid == series_id
+                            && task_index == index
+                            && (task_vid.is_empty() || task_vid == vid)
+                    });
+                    if !available {
+                        return json!({"success": false, "waiting": true});
+                    }
+                    meta.push((index, vid));
+                }
+                let mut start = 0.0f64;
+                let mut clips: Vec<Value> = Vec::new();
+                for (index, vid) in &meta {
+                    let duration = 60.0;
+                    clips.push(json!({
+                        "start": start,
+                        "duration": duration,
+                        "index": index,
+                        "vid": vid,
+                    }));
+                    start += duration;
+                }
+                let bytes = parts.len() as u64 * 12_000_000;
+                let dir = std::env::temp_dir().join(format!("hongguo-group-demo-{request_id}"));
+                let output = dir.join("group.mp4");
+                let url = output.display().to_string();
+                state.group_movies.insert(
+                    request_id.clone(),
+                    json!({
+                        "dir": dir.display().to_string(),
+                        "output": url,
+                        "clips": clips,
+                        "bytes": bytes,
+                        "ready": true,
+                    }),
+                );
+                json!({"success": true, "url": url, "clips": clips})
+            }
+            "release_group_movie" => {
+                let id = arg_first_str(args, "id", "requestId");
+                let freed = match state.group_movies.remove(&id) {
+                    Some(entry) => {
+                        let dir = jstr(&entry, "dir");
+                        if !dir.is_empty() {
+                            let _ = std::fs::remove_dir_all(&dir);
+                        }
+                        ji64(&entry, "bytes", 0)
+                    }
+                    None => 0,
+                };
+                json!({"success": true, "freed": freed})
+            }
             _ => json!({"success": false, "error": format!("未知桌面操作：{op}")}),
         }
     }
@@ -3733,7 +4744,7 @@ mod tests {
     fn demo_cloud_history_delete_and_update_download_page() {
         let mut backend = DemoBackend::new();
         let status = backend.update_action("status", &json!({}));
-        assert_eq!(status["currentVersion"], "10.1.0");
+        assert_eq!(status["currentVersion"], "10.2.4");
         assert_eq!(
             status["downloadPageUrl"],
             hg_core::update::DOWNLOAD_PAGE_URL
@@ -3873,5 +4884,291 @@ mod tests {
             backend.desktop_action("boss_key_get", &json!({}))["enabled"],
             true
         );
+    }
+
+    #[test]
+    fn demo_download_encoder_diagnostics_and_group_actions() {
+        let mut backend = DemoBackend::new();
+        assert_eq!(backend.app_info()["version"], "10.2.4");
+        assert_eq!(backend.settings()["download_encoder"], "auto");
+        let saved = backend
+            .save_settings(&json!({
+                "download_encoder": " NVENC ",
+                "max_concurrent_transcode": 4
+            }))
+            .unwrap();
+        assert_eq!(saved["download_encoder"], "nvenc");
+        let queue = backend.download_action("queue_status", &json!({}));
+        assert_eq!(queue["downloadEncoder"], "nvenc");
+        assert_eq!(queue["maxConcurrentTranscode"], 4);
+        assert_eq!(
+            queue["maxPostProcessing"],
+            hg_download::queue::max_post_processing_tasks(4)
+        );
+        let invalid = backend
+            .save_settings(&json!({"download_encoder": "gpu"}))
+            .unwrap_err();
+        assert_eq!(invalid, "下载编码器设置无效，请选择自动、显卡加速或仅 CPU");
+        assert_eq!(backend.settings()["download_encoder"], "nvenc");
+
+        let first = backend.diagnostics_action("detect_hardware_encoders", &json!({}));
+        assert_eq!(first["success"], true, "{first}");
+        assert_eq!(first["cached"], false);
+        assert_eq!(first["platform"], platform());
+        assert!(!jarr(&first, "encoders").is_empty());
+        assert!(jstr(&first, "recommendedH264").starts_with("h264_"));
+        assert!(jstr(&first, "recommendedHevc").starts_with("hevc_"));
+        let cached = backend.diagnostics_action("detect_hardware_encoders", &json!({}));
+        assert_eq!(cached["success"], true);
+        assert_eq!(cached["cached"], true);
+        let forced =
+            backend.diagnostics_action("detect_hardware_encoders", &json!({"force": true}));
+        assert_eq!(forced["success"], true);
+        assert_eq!(forced["cached"], false);
+
+        let waiting = backend.desktop_action(
+            "prepare_group_movie",
+            &json!({
+                "requestId": "demo-group-wait",
+                "seriesId": "7400000000000000004",
+                "parts": [
+                    {"vid": "7400000000000000004-98", "index": 98},
+                    {"vid": "7400000000000000004-99", "index": 99}
+                ],
+            }),
+        );
+        assert_eq!(waiting["success"], false, "{waiting}");
+        assert_eq!(waiting["waiting"], true);
+        let prepared = backend.desktop_action(
+            "prepare_group_movie",
+            &json!({
+                "requestId": "demo-group-1",
+                "seriesId": "7400000000000000004",
+                "parts": [
+                    {"vid": "7400000000000000004-1", "index": 1},
+                    {"vid": "7400000000000000004-2", "index": 2}
+                ],
+            }),
+        );
+        assert_eq!(prepared["success"], true, "{prepared}");
+        let clips = jarr(&prepared, "clips");
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0]["start"], 0.0);
+        assert_eq!(clips[1]["start"], 60.0);
+        assert_eq!(clips[1]["index"], 2);
+        assert!(jstr(&prepared, "url").ends_with("group.mp4"));
+        let released =
+            backend.desktop_action("release_group_movie", &json!({"id": "demo-group-1"}));
+        assert_eq!(released["success"], true, "{released}");
+        assert!(ji64(&released, "freed", 0) > 0);
+        let invalid_group = backend.desktop_action(
+            "prepare_group_movie",
+            &json!({"requestId": "", "seriesId": "7400000000000000004", "parts": []}),
+        );
+        assert_eq!(invalid_group["success"], false);
+    }
+
+    #[test]
+    fn demo_text_export_actions_and_download_export_wiring() {
+        let mut backend = DemoBackend::new();
+        let dir = std::env::temp_dir().join(format!(
+            "hg-demo-export-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        backend
+            .save_settings(&json!({"root": dir.display().to_string()}))
+            .unwrap();
+
+        let bad =
+            backend.download_action("export_danmaku_only", &json!({"seriesId": "not-a-number"}));
+        assert_eq!(bad["success"], false);
+        assert_eq!(bad["error"], "仅红果来源支持单独下载弹幕");
+
+        let sid = "7503745441910017049";
+        let started = backend.download_action(
+            "export_danmaku_only",
+            &json!({
+                "seriesId": sid,
+                "seriesTitle": "演示剧",
+                "episodes": [
+                    {"vid": "7503780574541122622", "vid_index": 1},
+                    {"vid": "7503780574541122623", "vid_index": 2}
+                ],
+                "requestId": "demo-export-1",
+            }),
+        );
+        assert_eq!(started["success"], true, "{started}");
+        assert_eq!(started["exportRequested"], true);
+        assert_eq!(started["requestId"], "demo-export-1");
+        assert_eq!(started["count"], 2);
+
+        let status =
+            backend.download_action("text_export_status", &json!({"requestId": "demo-export-1"}));
+        assert_eq!(status["success"], true, "{status}");
+        assert_eq!(status["active"], true);
+        assert_eq!(status["status"], "running");
+        assert_eq!(status["done"], 1);
+        assert_eq!(status["total"], 2);
+        assert_eq!(status["percent"], 50);
+        assert_eq!(status["vidIndex"], 1);
+        let directory = jstr(&status, "directory");
+        assert!(Path::new(&directory).is_dir());
+
+        let paused =
+            backend.download_action("pause_text_export", &json!({"requestId": "demo-export-1"}));
+        assert_eq!(paused["success"], true, "{paused}");
+        assert_eq!(paused["paused"], true);
+        let status =
+            backend.download_action("text_export_status", &json!({"requestId": "demo-export-1"}));
+        assert_eq!(status["status"], "paused");
+        assert_eq!(status["paused"], true);
+        assert_eq!(status["done"], 1);
+
+        let resumed =
+            backend.download_action("resume_text_export", &json!({"requestId": "demo-export-1"}));
+        assert_eq!(resumed["success"], true, "{resumed}");
+        assert_eq!(resumed["paused"], false);
+        let status =
+            backend.download_action("text_export_status", &json!({"requestId": "demo-export-1"}));
+        assert_eq!(status["status"], "done");
+        assert_eq!(status["active"], false);
+        assert_eq!(status["done"], 2);
+        assert_eq!(status["percent"], 100);
+        assert_eq!(
+            backend.download_action("pause_text_export", &json!({"requestId": "demo-export-1"}))
+                ["error"],
+            "当前没有进行中的弹幕导出任务"
+        );
+        assert_eq!(
+            backend.download_action("resume_text_export", &json!({"requestId": "demo-export-1"}))
+                ["error"],
+            "当前没有可继续的弹幕导出任务"
+        );
+        assert_eq!(
+            backend.download_action("cancel_text_export", &json!({"requestId": "demo-export-1"}))
+                ["error"],
+            "当前没有可取消的弹幕导出任务"
+        );
+
+        let second = backend.download_action(
+            "export_danmaku_only",
+            &json!({
+                "seriesId": sid,
+                "seriesTitle": "演示剧",
+                "episodes": [
+                    {"vid": "7503780574541122622", "vid_index": 1},
+                    {"vid": "7503780574541122623", "vid_index": 2}
+                ],
+                "requestId": "demo-export-2",
+            }),
+        );
+        assert_eq!(second["success"], true, "{second}");
+        let cancelled =
+            backend.download_action("cancel_text_export", &json!({"requestId": "demo-export-2"}));
+        assert_eq!(cancelled["success"], true, "{cancelled}");
+        assert_eq!(cancelled["cancelled"], true);
+        let status =
+            backend.download_action("text_export_status", &json!({"requestId": "demo-export-2"}));
+        assert_eq!(status["status"], "cancelled");
+        assert_eq!(status["cancelled"], true);
+        assert_eq!(status["active"], false);
+        assert_eq!(
+            backend.download_action("cancel_text_export", &json!({"requestId": "demo-export-2"}))
+                ["error"],
+            "当前没有可取消的弹幕导出任务"
+        );
+
+        let open = backend.download_action("open_export_folder", &json!({"dirPath": directory}));
+        assert_eq!(open["success"], true, "{open}");
+        assert_eq!(
+            backend.download_action("open_export_folder", &json!({"dirPath": ""}))["error"],
+            "缺少文件夹路径"
+        );
+        let outside = std::env::temp_dir().join(format!(
+            "hg-demo-outside-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&outside).unwrap();
+        assert_eq!(
+            backend.download_action(
+                "open_export_folder",
+                &json!({"dirPath": outside.display().to_string()})
+            )["error"],
+            "只能打开下载目录中的文件夹"
+        );
+        let _ = std::fs::remove_dir_all(&outside);
+
+        let batch = backend.download_action(
+            "download_batch",
+            &json!({
+                "seriesId": "7400000000000000005",
+                "seriesTitle": "逆风而行",
+                "episodes": [
+                    {"vid": "7400000000000000005-1", "vid_index": 1},
+                    {"vid": "7400000000000000005-2", "vid_index": 2}
+                ],
+                "quality": "1080p",
+                "export": {"danmaku": true},
+                "requestId": "demo-batch-exp",
+            }),
+        );
+        assert_eq!(batch["success"], true, "{batch}");
+        assert_eq!(batch["exportRequested"], true);
+        assert_eq!(batch["requestId"], "demo-batch-exp");
+        assert_eq!(batch["requested"], 2);
+        assert_eq!(
+            backend.download_action(
+                "cancel_text_export",
+                &json!({"requestId": "demo-batch-exp"})
+            )["success"],
+            true
+        );
+
+        let single = backend.download_action(
+            "download_single",
+            &json!({
+                "seriesId": "7400000000000000005",
+                "vidIndex": 10,
+                "quality": "720p",
+                "export": {"danmaku": true},
+                "requestId": "demo-single-exp",
+            }),
+        );
+        assert_eq!(single["success"], true, "{single}");
+        assert_eq!(single["exportRequested"], true);
+        assert_eq!(single["requestId"], "demo-single-exp");
+        assert_eq!(
+            backend.download_action(
+                "cancel_text_export",
+                &json!({"requestId": "demo-single-exp"})
+            )["success"],
+            true
+        );
+
+        let following = backend.download_action(
+            "download_following",
+            &json!({
+                "seriesId": "7400000000000000005",
+                "vidIndex": 30,
+                "quality": "720p",
+                "export": {"danmaku": true},
+                "requestId": "demo-follow-exp",
+            }),
+        );
+        assert_eq!(following["success"], true, "{following}");
+        assert_eq!(following["exportRequested"], true);
+        assert_eq!(following["requestId"], "demo-follow-exp");
+        assert_eq!(
+            backend.download_action(
+                "cancel_text_export",
+                &json!({"requestId": "demo-follow-exp"})
+            )["success"],
+            true
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

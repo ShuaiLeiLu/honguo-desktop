@@ -7,8 +7,10 @@ use crate::live_adapters::{
 };
 use crate::models::normalize_search_text;
 use crate::transport::HttpTransport;
+use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const APP_SEARCH_COOLDOWN_MS: i64 = 2 * 60 * 1000;
@@ -19,6 +21,17 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn is_web_network_failure(message: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)ERR_CONNECTION_|ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|network|连接|超时|socket",
+        )
+        .unwrap()
+    })
+    .is_match(message)
 }
 
 pub fn relaxed_hongguo_queries(keyword: &str) -> Vec<String> {
@@ -463,6 +476,7 @@ pub fn search_hongguo_aggregate_with<T: HttpTransport>(
         }
         Err(error) => {
             // Website failed. Try App/new-release fallbacks.
+            let mut app_search_succeeded_empty = false;
             if config.app_search_enabled
                 && config.app_search.is_some()
                 && page == 1
@@ -479,17 +493,21 @@ pub fn search_hongguo_aggregate_with<T: HttpTransport>(
                                 .unwrap_or_default();
                             if !results.is_empty() {
                                 let mut out = app;
+                                if let Some(obj) = out.as_object_mut() {
+                                    // App fallback succeeded: do not mark the response partial or failed.
+                                    obj.remove("partial");
+                                    obj.remove("error");
+                                }
+                                out["success"] = json!(true);
                                 out["via"] = json!("app");
+                                out["channel"] = json!("app");
                                 out["pageTitle"] = json!("");
-                                out["partial"] = json!(true);
-                                out["error"] = json!(format!(
-                                    "官网搜索未完成：{}；已自动切换 App 搜索",
-                                    error.message
-                                ));
                                 out["apiError"] = json!(error.message);
+                                out["api_error"] = json!(error.message);
                                 out["meta"] = json!({"total": results.len(), "page": 1, "hasMore": out.get("hasMore") == Some(&Value::Bool(true)), "relaxed": false});
                                 return out;
                             }
+                            app_search_succeeded_empty = true;
                             app_error = "App 搜索没有返回结果".into();
                         }
                         Err(err) => {
@@ -539,6 +557,16 @@ pub fn search_hongguo_aggregate_with<T: HttpTransport>(
                         }
                     }
                 }
+            }
+            if app_search_succeeded_empty && is_web_network_failure(&error.message) {
+                return json!({
+                    "success": true, "results": [], "via": "app", "channel": "app",
+                    "page": 1, "total": 0, "totalPages": 0, "total_pages": 0,
+                    "hasMore": false, "has_more": false,
+                    "nextPage": null, "cursor": null, "pageTitle": "",
+                    "apiError": error.message, "api_error": error.message,
+                    "meta": {"total": 0, "page": 1, "hasMore": false, "relaxed": false},
+                });
             }
             search_error_to_value(&error, keyword, page)
         }
@@ -746,5 +774,113 @@ mod tests {
         );
         assert_eq!(failed["success"], false);
         assert!(failed["error"].is_string());
+    }
+
+    struct FailingMock {
+        error: String,
+    }
+    impl HttpTransport for FailingMock {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, String> {
+            Err(self.error.clone())
+        }
+    }
+
+    #[test]
+    fn app_fallback_with_results_is_clean_success_with_api_error() {
+        let mock = Mock::new(vec![(503, String::new())]);
+        let mut config = HongguoSearchConfig {
+            fuzzy: true,
+            app_search_enabled: true,
+            app_search: Some(Box::new(|keyword, _| {
+                Ok(json!({
+                    "success": true,
+                    "channel": "app",
+                    "results": [{"series_id": "8000001", "series_title": keyword}],
+                    "hasMore": true,
+                    "cursor": {"search_id": "fallback-search"},
+                }))
+            })),
+            ..HongguoSearchConfig::default()
+        };
+        let result = search_hongguo_aggregate_with(
+            &mock,
+            "接班",
+            1,
+            Some(now_ms() + 10_000),
+            &mut config,
+            now_ms(),
+        );
+        assert_eq!(result["success"], true);
+        assert_eq!(result["via"], "app");
+        assert_eq!(result["channel"], "app");
+        assert!(result
+            .get("partial")
+            .map(|v| v != &json!(true))
+            .unwrap_or(true));
+        assert!(result.get("error").is_none());
+        assert!(result["apiError"].as_str().unwrap().contains("503"));
+        assert!(result["api_error"].as_str().unwrap().contains("503"));
+        assert_eq!(result["results"][0]["series_title"], "接班");
+    }
+
+    #[test]
+    fn empty_app_fallback_on_web_network_failure_returns_clean_empty_success() {
+        let mock = FailingMock {
+            error: "ECONNRESET".into(),
+        };
+        let mut config = HongguoSearchConfig {
+            fuzzy: true,
+            app_search_enabled: true,
+            app_search: Some(Box::new(|_, _| {
+                Ok(json!({
+                    "success": true,
+                    "channel": "app",
+                    "results": [],
+                    "hasMore": false,
+                }))
+            })),
+            ..HongguoSearchConfig::default()
+        };
+        let result = search_hongguo_aggregate_with(
+            &mock,
+            "没有结果",
+            1,
+            Some(now_ms() + 10_000),
+            &mut config,
+            now_ms(),
+        );
+        assert_eq!(result["success"], true);
+        assert_eq!(result["results"], json!([]));
+        assert_eq!(result["via"], "app");
+        assert_eq!(result["channel"], "app");
+        assert_eq!(result["page"], 1);
+        assert_eq!(result["total"], 0);
+        assert_eq!(result["total_pages"], 0);
+        assert_eq!(result["totalPages"], 0);
+        assert_eq!(result["has_more"], false);
+        assert_eq!(result["hasMore"], false);
+        assert!(result["api_error"].as_str().unwrap().contains("ECONNRESET"));
+        assert!(result.get("error").is_none());
+
+        // A non-network website failure must still surface as an error.
+        let http_failure = Mock::new(vec![(503, String::new())]);
+        let mut config2 = HongguoSearchConfig {
+            fuzzy: true,
+            app_search_enabled: true,
+            app_search: Some(Box::new(|_, _| {
+                Ok(json!({"success": true, "channel": "app", "results": [], "hasMore": false}))
+            })),
+            ..HongguoSearchConfig::default()
+        };
+        let failed = search_hongguo_aggregate_with(
+            &http_failure,
+            "没有结果",
+            1,
+            Some(now_ms() + 10_000),
+            &mut config2,
+            now_ms(),
+        );
+        assert_eq!(failed["success"], false);
+        assert!(failed["error"].as_str().unwrap().contains("503"));
     }
 }

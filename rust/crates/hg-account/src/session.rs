@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub const WEB_BASE: &str = "https://hongguoduanju.com";
 pub const WEB_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
@@ -124,6 +124,31 @@ fn js_string(value: Option<&Value>) -> String {
         Some(Value::Bool(b)) => b.to_string(),
         Some(v) => v.to_string(),
     }
+}
+
+fn json_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map(|v| v != 0.0 && !v.is_nan()).unwrap_or(false),
+        Value::String(s) => !s.is_empty(),
+        _ => true,
+    }
+}
+
+fn pick_truthy<'a>(item: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter()
+        .find_map(|key| item.get(*key).filter(|value| json_truthy(value)))
+}
+
+fn nullish_field<'a>(item: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    let obj = item.as_object()?;
+    for key in keys {
+        if let Some(value) = obj.get(*key).filter(|value| !value.is_null()) {
+            return Some(value);
+        }
+    }
+    None
 }
 
 fn id_1_30(text: &str) -> bool {
@@ -243,6 +268,53 @@ pub fn history_delete_payload(entries: &[Value], update_time_ms: i64) -> Result<
     Ok(format!("{{\"update_datas\":[{}]}}", serialized.join(",")))
 }
 
+pub fn history_upsert_payload(entries: &[Value], update_time_ms: u64) -> String {
+    let now_ms = if update_time_ms == 0 {
+        now_millis().max(0) as u64
+    } else {
+        update_time_ms
+    };
+    let mut serialized: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for item in entries {
+        let sid = nullish_string_field(item, &["book_id", "series_id"]);
+        if !id_1_30_nonzero(&sid) || !seen.insert(sid.clone()) {
+            continue;
+        }
+        let vid_raw = nullish_string_field(item, &["item_id", "vid", "episode_id"]);
+        let vid = if id_1_30_nonzero(&vid_raw) {
+            vid_raw
+        } else {
+            "0".to_string()
+        };
+        let raw_index = finite_or_zero(js_num(item.get("vid_index")));
+        let vid_index = js_floor_i64(if raw_index == 0.0 { 1.0 } else { raw_index }).max(1);
+        let raw_play = finite_or_zero(js_num(item.get("current_play_time")));
+        let play_source = if raw_play != 0.0 {
+            raw_play
+        } else {
+            finite_or_zero(js_num(item.get("currentTime"))) * 1000.0
+        };
+        let play_ms = js_round_i64(play_source).max(1000);
+        let raw_read = finite_or_zero(js_num(nullish_field(
+            item,
+            &["read_timestamp_ms", "updatedAt"],
+        )));
+        let read_ms = if raw_read == 0.0 {
+            now_ms
+        } else {
+            js_floor_i64(raw_read).max(0) as u64
+        };
+        serialized.push(format!(
+            "{{\"book_id\":{sid},\"book_type\":2,\"vid\":{vid},\"vid_index\":{vid_index},\"current_play_position\":{play_ms},\"player_accumulate_total_time\":{play_ms},\"read_timestamp_ms\":{read_ms},\"update_timestamp_ms\":{now_ms},\"is_delete\":false}}"
+        ));
+    }
+    if serialized.is_empty() {
+        return String::new();
+    }
+    format!("{{\"update_datas\":[{}]}}", serialized.join(","))
+}
+
 fn non_zero_error(payload: &Value, allow_null: bool) -> Result<Option<Value>, String> {
     let obj = payload
         .as_object()
@@ -345,12 +417,18 @@ pub fn parse_passport_profile(payload: &Value) -> Result<Value, String> {
     {
         return Err("红果账号编号无效，请重新扫码".into());
     }
-    let raw_name = data
-        .get("name")
-        .or_else(|| data.get("screen_name"))
-        .or_else(|| data.get("username"));
-    let nickname = clean_account_text(raw_name);
+    let nickname = clean_account_text(pick_truthy(&data, &["screen_name", "name", "username"]));
     Ok(json!({"id": id, "nickname": if nickname.is_empty() { "红果用户" } else { &nickname }}))
+}
+
+fn placeholder_nickname_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^用户\d{5,}$").unwrap())
+}
+
+pub fn is_placeholder_nickname(value: &str) -> bool {
+    let text = clean_account_text(Some(&Value::String(value.to_string())));
+    text.is_empty() || text == "红果用户" || placeholder_nickname_re().is_match(&text)
 }
 
 pub fn parse_stored_profile(value: Option<&Value>) -> Option<Value> {
@@ -649,6 +727,7 @@ pub struct AccountRequestOptions {
     pub extra_headers: HashMap<String, String>,
     pub session_check: bool,
     pub deadline: Option<i64>,
+    pub preserve_large_integer_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1377,11 +1456,7 @@ impl AccountService {
                 return Err("登录响应的账号身份不一致，请重试".into());
             }
         }
-        let nickname = clean_account_text(
-            data.get("screen_name")
-                .or_else(|| data.get("name"))
-                .or_else(|| data.get("username")),
-        );
+        let nickname = clean_account_text(pick_truthy(&data, &["screen_name", "name", "username"]));
         let next_profile = json!({"id": uid, "nickname": if nickname.is_empty() { "红果用户" } else { &nickname }});
         let mut next_credentials = Map::new();
         next_credentials.insert(
@@ -2091,7 +2166,7 @@ impl AccountService {
                 "/reading/bookapi/read_progress/upload/v1/",
                 &[],
                 AccountRequestOptions {
-                    payload: Some(json!({"books": [book], "write_mode": 1})),
+                    payload: Some(json!({"books": [book.clone()], "write_mode": 1})),
                     session_check: true,
                     ..Default::default()
                 },
@@ -2101,6 +2176,34 @@ impl AccountService {
                         return Ok(());
                     }
                     let _ = response_data_allowing_empty(&result);
+                    let history_payload = history_upsert_payload(&[book], self.now().max(0) as u64);
+                    if !history_payload.is_empty() {
+                        let history_result = match self.account_json(
+                            "/reading/bookapi/read_history/update/v1/",
+                            &[],
+                            AccountRequestOptions {
+                                raw_payload: Some(history_payload),
+                                session_check: true,
+                                ..Default::default()
+                            },
+                        ) {
+                            Ok(result) => result,
+                            Err(_) => {
+                                if self.sync_id == session {
+                                    self.queued.clear();
+                                    break;
+                                }
+                                return Ok(());
+                            }
+                        };
+                        if self.sync_id != session {
+                            return Ok(());
+                        }
+                        if response_data_allowing_empty(&history_result).is_err() {
+                            self.queued.clear();
+                            break;
+                        }
+                    }
                     let same = self
                         .credentials
                         .as_ref()
@@ -2145,6 +2248,78 @@ impl AccountService {
             self.emit_progress();
         }
         Ok(())
+    }
+
+    fn enrich_profile_from_app(&mut self, current: &Value, token: u64) {
+        let Some(profile) = self.profile.clone() else {
+            return;
+        };
+        let id = profile
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let nickname = profile
+            .get("nickname")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if id.is_empty()
+            || !is_placeholder_nickname(&nickname)
+            || token != self.generation
+            || self.credentials.as_ref() != Some(current)
+        {
+            return;
+        }
+        let raw = match self.account_json(
+            "/reading/user/profile/get/v",
+            &[
+                ("target_user_id".into(), id.clone()),
+                ("user_id".into(), id),
+            ],
+            AccountRequestOptions {
+                host: Some("api5-normal-lq.fqnovel.com".into()),
+                preserve_large_integer_fields: vec!["user_id".into()],
+                deadline: Some(self.now() + 6000),
+                ..Default::default()
+            },
+        ) {
+            Ok(raw) => raw,
+            Err(_) => return,
+        };
+        if token != self.generation
+            || self.credentials.as_ref() != Some(current)
+            || self.profile.is_none()
+        {
+            return;
+        }
+        let data = raw.get("data");
+        let root = data
+            .and_then(|data| data.get("user_info"))
+            .filter(|value| json_truthy(value))
+            .or_else(|| {
+                data.and_then(|data| data.get("profile"))
+                    .filter(|value| json_truthy(value))
+            })
+            .or_else(|| data.filter(|value| json_truthy(value)))
+            .or_else(|| Some(&raw).filter(|value| json_truthy(value)));
+        let Some(root) = root else {
+            return;
+        };
+        let app_name = clean_account_text(pick_truthy(root, &["screen_name", "name", "nickname"]));
+        if app_name.is_empty() || is_placeholder_nickname(&app_name) {
+            return;
+        }
+        if let Some(profile) = self.profile.as_mut().and_then(Value::as_object_mut) {
+            profile.insert("nickname".into(), Value::String(app_name));
+        }
+        let mut doc = current.clone();
+        if let Some(profile) = self.profile.clone() {
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert("profile".into(), profile);
+            }
+        }
+        let _ = self.session_store.save(&doc);
     }
 
     fn fetch_cloud_history_snapshot(&mut self) -> (Result<Value, String>, Result<Value, String>) {
@@ -2349,18 +2524,17 @@ impl AccountService {
                         .map(|_| ())
                         .map_err(|_| TransportError::code("API", "红果账号操作未完成"))
                 });
+            let mut progress_synced: Vec<usize> = Vec::new();
             match result {
                 Ok(_) => {
-                    for (meta, _) in chunk {
-                        record_success(meta, &mut uploaded, &mut newest);
-                    }
+                    progress_synced.extend(0..chunk.len());
                 }
                 Err(_) => {
                     if chunk.len() == 1 {
                         failed += 1;
                         continue;
                     }
-                    for (meta, book) in chunk {
+                    for (index, (_, book)) in chunk.iter().enumerate() {
                         if token != self.generation {
                             return Ok(
                                 json!({"success": true, "signedIn": false, "account": null, "uploaded": uploaded, "skipped": skipped, "unverified": unverified, "failed": failed, "total": candidates.len()}),
@@ -2371,7 +2545,9 @@ impl AccountService {
                                 "/reading/bookapi/read_progress/upload/v1/",
                                 &[],
                                 AccountRequestOptions {
-                                    payload: Some(json!({"books": [book], "write_mode": 1})),
+                                    payload: Some(
+                                        json!({"books": [book.clone()], "write_mode": 1}),
+                                    ),
                                     ..Default::default()
                                 },
                             )
@@ -2380,9 +2556,85 @@ impl AccountService {
                                     .map(|_| ())
                                     .map_err(|_| TransportError::code("API", "红果账号操作未完成"))
                             }) {
-                            Ok(_) => record_success(meta, &mut uploaded, &mut newest),
+                            Ok(_) => progress_synced.push(index),
                             Err(_) => failed += 1,
                         }
+                    }
+                }
+            }
+            if progress_synced.is_empty() {
+                continue;
+            }
+            let synced_books: Vec<Value> = progress_synced
+                .iter()
+                .map(|index| chunk[*index].1.clone())
+                .collect();
+            let history_payload = history_upsert_payload(&synced_books, self.now().max(0) as u64);
+            let mut history_failed = false;
+            if !history_payload.is_empty() {
+                match self.account_json(
+                    "/reading/bookapi/read_history/update/v1/",
+                    &[],
+                    AccountRequestOptions {
+                        raw_payload: Some(history_payload),
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(r) => {
+                        if token != self.generation {
+                            return Ok(
+                                json!({"success": true, "signedIn": false, "account": null, "uploaded": uploaded, "skipped": skipped, "unverified": unverified, "failed": failed, "total": candidates.len()}),
+                            );
+                        }
+                        if response_data_allowing_empty(&r).is_err() {
+                            history_failed = true;
+                        }
+                    }
+                    Err(_) => history_failed = true,
+                }
+            }
+            if !history_failed {
+                for index in progress_synced {
+                    record_success(&chunk[index].0, &mut uploaded, &mut newest);
+                }
+            } else if progress_synced.len() == 1 {
+                failed += 1;
+            } else {
+                for index in progress_synced {
+                    if token != self.generation {
+                        return Ok(
+                            json!({"success": true, "signedIn": false, "account": null, "uploaded": uploaded, "skipped": skipped, "unverified": unverified, "failed": failed, "total": candidates.len()}),
+                        );
+                    }
+                    let single_payload =
+                        history_upsert_payload(&[chunk[index].1.clone()], self.now().max(0) as u64);
+                    let mut single_failed = false;
+                    if !single_payload.is_empty() {
+                        match self.account_json(
+                            "/reading/bookapi/read_history/update/v1/",
+                            &[],
+                            AccountRequestOptions {
+                                raw_payload: Some(single_payload),
+                                ..Default::default()
+                            },
+                        ) {
+                            Ok(r) => {
+                                if token != self.generation {
+                                    return Ok(
+                                        json!({"success": true, "signedIn": false, "account": null, "uploaded": uploaded, "skipped": skipped, "unverified": unverified, "failed": failed, "total": candidates.len()}),
+                                    );
+                                }
+                                if response_data_allowing_empty(&r).is_err() {
+                                    single_failed = true;
+                                }
+                            }
+                            Err(_) => single_failed = true,
+                        }
+                    }
+                    if single_failed {
+                        failed += 1;
+                    } else {
+                        record_success(&chunk[index].0, &mut uploaded, &mut newest);
                     }
                 }
             }
@@ -2423,6 +2675,19 @@ impl AccountService {
                 history_complete: false,
                 cloud_history_rows: Vec::new(),
             });
+        }
+        let current = self.credentials.clone();
+        if let Some(current) = current.as_ref() {
+            self.enrich_profile_from_app(current, token);
+            if token != self.generation || self.credentials.as_ref() != Some(current) {
+                return Ok(HistorySnapshot {
+                    stale: true,
+                    response: json!({"success": true, "signedIn": false, "account": null, "results": []}),
+                    history_readable: false,
+                    history_complete: false,
+                    cloud_history_rows: Vec::new(),
+                });
+            }
         }
         let complete = history_res.is_ok() && progress_res.is_ok();
         let history_readable = history_res.is_ok();
@@ -2960,6 +3225,7 @@ mod tests {
             user,
             history_payload.clone(),
             progress_payload.clone(),
+            upload.clone(),
             upload,
             history_payload,
             progress_payload,
@@ -2989,6 +3255,21 @@ mod tests {
             service.session_store.load().unwrap().unwrap()["pending"],
             json!({})
         );
+        let requests = mock.requests();
+        let progress_pos = requests
+            .iter()
+            .position(|r| r.url.contains("/read_progress/upload/v1/"))
+            .unwrap();
+        let history_pos = requests
+            .iter()
+            .position(|r| r.url.contains("/read_history/update/v1/"))
+            .unwrap();
+        assert!(history_pos > progress_pos);
+        let history_body =
+            String::from_utf8_lossy(requests[history_pos].body.as_deref().unwrap_or(&[]))
+                .to_string();
+        assert!(history_body.contains("\"is_delete\":false"));
+        assert!(history_body.contains("\"book_id\":7001234567890123456"));
         let result = service.upload_local_history("7001234567890123456", &[
             json!({"series_id": "7001234567890123456", "series_title": "剧A", "item_id": "101", "vid_index": 3, "currentTime": 80.0, "duration": 120.0, "total": 10, "updatedAt": 1700000000000i64})
         ]).unwrap();
@@ -3504,5 +3785,255 @@ mod tests {
         assert_eq!(write_failed["deletedIds"], json!([]));
         assert_eq!(write_failed["remainingIds"], json!(["7491234567890123459"]));
         assert_eq!(write_failed["error"], "删除失败");
+    }
+
+    #[test]
+    fn passport_profile_prefers_screen_name_and_identifies_placeholder_nicknames() {
+        let parsed = parse_passport_profile(&json!({
+            "message": "success",
+            "data": {
+                "user_id_str": "9988",
+                "name": "用户2827905767718",
+                "screen_name": "真实昵称",
+            }
+        }))
+        .unwrap();
+        assert_eq!(parsed["nickname"], "真实昵称");
+        let fallback = parse_passport_profile(&json!({
+            "code": 0,
+            "data": {"user_id": 9988, "name": "普通昵称"}
+        }))
+        .unwrap();
+        assert_eq!(fallback["nickname"], "普通昵称");
+        assert!(is_placeholder_nickname(""));
+        assert!(is_placeholder_nickname("红果用户"));
+        assert!(is_placeholder_nickname("用户12345"));
+        assert!(!is_placeholder_nickname("用户1234"));
+        assert!(!is_placeholder_nickname("真实昵称"));
+    }
+
+    #[test]
+    fn history_upsert_payload_preserves_large_ids_and_minimums() {
+        let payload = history_upsert_payload(
+            &[json!({
+                "book_id": "7000000000000000123",
+                "item_id": "7000000000000000456",
+                "vid_index": 3,
+                "current_play_time": 12000,
+                "read_timestamp_ms": 1700000001000u64
+            })],
+            1700000002000,
+        );
+        assert_eq!(
+            payload,
+            "{\"update_datas\":[{\"book_id\":7000000000000000123,\"book_type\":2,\"vid\":7000000000000000456,\"vid_index\":3,\"current_play_position\":12000,\"player_accumulate_total_time\":12000,\"read_timestamp_ms\":1700000001000,\"update_timestamp_ms\":1700000002000,\"is_delete\":false}]}"
+        );
+        let minimums = history_upsert_payload(
+            &[json!({
+                "series_id": "7000000000000000124",
+                "episode_id": "7000000000000000457",
+                "vid_index": 0,
+                "current_play_time": 100,
+                "updatedAt": 1700000003000u64
+            })],
+            1700000004000,
+        );
+        assert!(minimums.contains("\"book_id\":7000000000000000124,"));
+        assert!(minimums.contains("\"vid\":7000000000000000457,"));
+        assert!(minimums.contains("\"vid_index\":1,"));
+        assert!(minimums.contains("\"current_play_position\":1000,"));
+        assert!(minimums.contains("\"player_accumulate_total_time\":1000,"));
+        assert!(minimums.contains("\"read_timestamp_ms\":1700000003000,"));
+        assert!(minimums.contains("\"is_delete\":false"));
+        let numeric_ids = history_upsert_payload(
+            &[json!({
+                "book_id": 7000000000000000125u64,
+                "vid": 7000000000000000458u64,
+                "vid_index": 2,
+                "currentTime": 0.5
+            })],
+            1,
+        );
+        assert!(numeric_ids.contains("\"book_id\":7000000000000000125,"));
+        assert!(numeric_ids.contains("\"vid\":7000000000000000458,"));
+        assert!(numeric_ids.contains("\"current_play_position\":1000,"));
+        let deduped = history_upsert_payload(
+            &[
+                json!({"book_id": "7000000000000000123", "vid_index": 1}),
+                json!({"book_id": "7000000000000000123", "vid_index": 2}),
+            ],
+            1,
+        );
+        assert_eq!(deduped.matches("\"book_id\":").count(), 1);
+        assert_eq!(
+            history_upsert_payload(&[json!({"book_id": "0"}), json!({"book_id": "000"})], 1),
+            ""
+        );
+        assert_eq!(history_upsert_payload(&[], 1), "");
+    }
+
+    #[test]
+    fn enrich_profile_from_app_replaces_placeholder_and_skips_real_nicknames() {
+        let profile_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let requests_state = profile_requests.clone();
+        let mock = DynamicTransport::new(move |request| {
+            let url = request.url.as_str();
+            if url.contains("/passport/account/info/v2/") {
+                return ok_json(json!({"code": 0, "data": {
+                    "user_id_str": "42", "name": "用户2827905767718"
+                }}));
+            }
+            if url.contains("/read_history/list/") {
+                return ok_json(json!({"code": 0, "data": {"data_list": []}}));
+            }
+            if url.contains("/read_progress/list/") {
+                return ok_json(json!({"code": 0, "data": {"video_data": []}}));
+            }
+            if url.contains("/reading/user/profile/get/v") {
+                requests_state.lock().unwrap().push(request.url.clone());
+                return ok_json(json!({"code": 0, "data": {
+                    "user_info": {"user_id_str": "42", "screen_name": "红果官方昵称"}
+                }}));
+            }
+            Err(TransportError::code(
+                "UNEXPECTED",
+                format!("Unexpected account request: {url}"),
+            ))
+        });
+        let mut service = AccountService::with_transport(
+            temp_path("enrich-profile"),
+            Box::new(MemorySafeStorage),
+            mock,
+        );
+        let signed_in = service.complete_web_login("sessionid=fixture").unwrap();
+        assert_eq!(signed_in["account"]["nickname"], "用户2827905767718");
+        let refreshed = service.history(true).unwrap();
+        assert_eq!(refreshed["account"]["nickname"], "红果官方昵称");
+        assert_eq!(
+            service.session_store.load().unwrap().unwrap()["profile"]["nickname"],
+            "红果官方昵称"
+        );
+        let requests = profile_requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("api5-normal-lq.fqnovel.com"));
+        assert!(requests[0].contains("target_user_id=42"));
+        assert!(requests[0].contains("user_id=42"));
+
+        let real_name_requests = Arc::new(Mutex::new(0u32));
+        let real_state = real_name_requests.clone();
+        let mock_real = DynamicTransport::new(move |request| {
+            let url = request.url.as_str();
+            if url.contains("/passport/account/info/v2/") {
+                return ok_json(json!({"code": 0, "data": {
+                    "user_id_str": "42", "name": "测试账号"
+                }}));
+            }
+            if url.contains("/read_history/list/") {
+                return ok_json(json!({"code": 0, "data": {"data_list": []}}));
+            }
+            if url.contains("/read_progress/list/") {
+                return ok_json(json!({"code": 0, "data": {"video_data": []}}));
+            }
+            if url.contains("/reading/user/profile/get/v") {
+                *real_state.lock().unwrap() += 1;
+                return ok_json(json!({"code": 0, "data": {}}));
+            }
+            Err(TransportError::code(
+                "UNEXPECTED",
+                format!("Unexpected account request: {url}"),
+            ))
+        });
+        let mut real_service = AccountService::with_transport(
+            temp_path("real-profile"),
+            Box::new(MemorySafeStorage),
+            mock_real,
+        );
+        real_service
+            .complete_web_login("sessionid=fixture")
+            .unwrap();
+        let refreshed_real = real_service.history(true).unwrap();
+        assert_eq!(refreshed_real["account"]["nickname"], "测试账号");
+        assert_eq!(*real_name_requests.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn upload_local_history_retries_only_history_update_with_single_fallback() {
+        struct UploadState {
+            progress_uploads: u32,
+            history_updates: u32,
+            history_bodies: Vec<String>,
+            order: Vec<&'static str>,
+        }
+        let state = Arc::new(Mutex::new(UploadState {
+            progress_uploads: 0,
+            history_updates: 0,
+            history_bodies: vec![],
+            order: vec![],
+        }));
+        let mock_state = state.clone();
+        let mock = DynamicTransport::new(move |request| {
+            let url = request.url.as_str();
+            if url.contains("/passport/account/info/v2/") {
+                return ok_json(account_info_json());
+            }
+            if url.contains("/read_history/list/") {
+                return ok_json(json!({"code": 0, "data": {"data_list": []}}));
+            }
+            if url.contains("/read_progress/list/") {
+                return ok_json(json!({"code": 0, "data": {"video_data": []}}));
+            }
+            if url.contains("/read_progress/upload/") {
+                let mut st = mock_state.lock().unwrap();
+                st.progress_uploads += 1;
+                st.order.push("progress");
+                return ok_json(json!({"code": 0, "data": null}));
+            }
+            if url.contains("/read_history/update/") {
+                let body =
+                    String::from_utf8_lossy(request.body.as_deref().unwrap_or(&[])).to_string();
+                let mut st = mock_state.lock().unwrap();
+                st.history_updates += 1;
+                st.order.push("history");
+                st.history_bodies.push(body.clone());
+                if st.history_updates == 1 || body.contains("7000000000000000022") {
+                    return ok_json(json!({"code": 7, "data": null}));
+                }
+                return ok_json(json!({"code": 0, "data": null}));
+            }
+            Err(TransportError::code(
+                "UNEXPECTED",
+                format!("Unexpected account request: {url}"),
+            ))
+        });
+        let mut service = AccountService::with_transport(
+            temp_path("upload-split"),
+            Box::new(MemorySafeStorage),
+            mock,
+        );
+        service.set_clock(|| 1_700_000_005_000);
+        service.complete_web_login("sessionid=fixture").unwrap();
+        let result = service
+            .upload_local_history(
+                "42",
+                &[
+                    json!({"series_id": "7000000000000000021", "series_title": "剧一", "item_id": "7000000000000000121", "vid_index": 1, "currentTime": 10.0, "duration": 60.0, "total": 10, "updatedAt": 1_700_000_001_000i64}),
+                    json!({"series_id": "7000000000000000022", "series_title": "剧二", "item_id": "7000000000000000122", "vid_index": 2, "currentTime": 20.0, "duration": 60.0, "total": 10, "updatedAt": 1_700_000_002_000i64}),
+                ],
+            )
+            .unwrap();
+        assert_eq!(result["success"], true);
+        assert_eq!(result["uploaded"], 1);
+        assert_eq!(result["failed"], 1);
+        let st = state.lock().unwrap();
+        assert_eq!(st.progress_uploads, 1);
+        assert_eq!(st.history_updates, 3);
+        assert_eq!(st.order.first().copied(), Some("progress"));
+        assert!(st.order[1..].iter().all(|entry| *entry == "history"));
+        assert!(st
+            .history_bodies
+            .iter()
+            .all(|body| body.contains("\"is_delete\":false")));
+        assert!(st.history_bodies[0].contains("7000000000000000021"));
+        assert!(st.history_bodies[0].contains("7000000000000000022"));
     }
 }

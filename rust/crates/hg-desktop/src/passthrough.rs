@@ -667,14 +667,14 @@ impl DesktopUxController {
             }));
         } else if let Some(bounds) = target_bounds {
             let min_width = if target_layout == "portrait" {
-                420
+                340
             } else {
-                900
+                640
             };
             let min_height = if target_layout == "portrait" {
-                560
+                480
             } else {
-                620
+                440
             };
             window.set_minimum_size(min_width.min(bounds.width), min_height.min(bounds.height));
             window.set_bounds(bounds);
@@ -755,7 +755,7 @@ impl DesktopUxController {
                 "bounds": bounds_value(&bounds),
             }));
         } else {
-            window.set_minimum_size(420.min(bounds.width), 560.min(bounds.height));
+            window.set_minimum_size(340.min(bounds.width), 480.min(bounds.height));
             window.set_bounds(bounds);
         }
         self.shared.inner.lock().unwrap().portrait_fitted = true;
@@ -1227,11 +1227,19 @@ mod tests {
         assert_eq!(fit["fitted"], true);
         let fitted_bounds = window.state.lock().unwrap().bounds;
         assert!(fitted_bounds.width < fitted_bounds.height);
+        assert_eq!(
+            window.state.lock().unwrap().minimum,
+            (340.min(fitted_bounds.width), 480.min(fitted_bounds.height))
+        );
         assert_eq!(controller.get_portrait_fit()["fitted"], true);
         let restored = controller.fit_portrait_window(&json!({"restore": true}));
         assert_eq!(restored["success"], true);
         assert_eq!(restored["fitted"], false);
         assert_eq!(window.state.lock().unwrap().bounds, original);
+        assert_eq!(
+            window.state.lock().unwrap().minimum,
+            (640.min(original.width), 440.min(original.height))
+        );
         assert_eq!(controller.get_portrait_fit()["fitted"], false);
 
         let shot = controller.save_video_screenshot(&json!({

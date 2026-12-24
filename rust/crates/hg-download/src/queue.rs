@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SOURCE_RETRY_DELAYS: [i64; 3] = [3 * 60_000, 8 * 60_000, 15 * 60_000];
@@ -19,6 +20,12 @@ pub const TRANSFER_RETRY_DELAYS: [i64; 3] = [10_000, 30_000, 60_000];
 pub const REJECTION_RETRY_DELAYS: [i64; 6] = [15_000, 30_000, 60_000, 120_000, 300_000, 600_000];
 pub const MAX_GLOBAL_DOWNLOAD_COOLDOWN_MS: i64 = 60_000;
 
+/// Mirrors `maxPostProcessingTasks` in `main.js`.
+pub fn max_post_processing_tasks(max_concurrent_transcode: usize) -> usize {
+    (max_concurrent_transcode.max(1) + 1).max(2)
+}
+
+#[cfg(test)]
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -387,7 +394,9 @@ pub struct DownloadQueue {
     pub running_paths: HashSet<String>,
     pub active: usize,
     pub active_post: usize,
+    pub active_post_processing: usize,
     pub max_concurrent: usize,
+    pub max_concurrent_transcode: usize,
     pub cooldown_until: i64,
     pub source_rejection_streak: u32,
     pub events: Vec<Value>,
@@ -397,6 +406,7 @@ pub struct DownloadQueue {
     pub quit: bool,
     released: HashSet<String>,
     post_held: HashSet<String>,
+    pending_started: Vec<Value>,
 }
 
 impl DownloadQueue {
@@ -408,7 +418,9 @@ impl DownloadQueue {
             running_paths: HashSet::new(),
             active: 0,
             active_post: 0,
+            active_post_processing: 0,
             max_concurrent: max_concurrent.clamp(1, 10),
+            max_concurrent_transcode: 1,
             cooldown_until: 0,
             source_rejection_streak: 0,
             events: Vec::new(),
@@ -418,6 +430,7 @@ impl DownloadQueue {
             quit: false,
             released: HashSet::new(),
             post_held: HashSet::new(),
+            pending_started: Vec::new(),
         }
     }
 
@@ -448,6 +461,23 @@ impl DownloadQueue {
     pub fn clear_source_backoff(&mut self) {
         self.source_rejection_streak = 0;
         self.cooldown_until = 0;
+    }
+
+    pub fn set_max_concurrent_transcode(&mut self, value: usize) -> usize {
+        self.max_concurrent_transcode = value.max(1);
+        self.max_concurrent_transcode
+    }
+
+    pub fn set_max_concurrent_transcodes(&mut self, value: usize) -> usize {
+        self.set_max_concurrent_transcode(value)
+    }
+
+    pub fn max_post_processing_tasks(&self) -> usize {
+        crate::queue::max_post_processing_tasks(self.max_concurrent_transcode)
+    }
+
+    pub fn post_processing_limit(&self) -> usize {
+        crate::queue::max_post_processing_tasks(self.max_concurrent_transcode)
     }
 
     pub fn repair_all_destinations(&mut self) {
@@ -680,6 +710,7 @@ impl DownloadQueue {
         if self.quit {
             return Vec::new();
         }
+        let mut started = std::mem::take(&mut self.pending_started);
         let valid_pending: HashSet<String> = self
             .tasks
             .iter()
@@ -744,8 +775,8 @@ impl DownloadQueue {
             self.repair_one(id);
         }
         let cooldown = self.cooldown_until - now;
-        let mut started = Vec::new();
-        while self.active < self.max_concurrent {
+        let post_limit = self.post_processing_limit();
+        while self.active < self.max_concurrent && self.active_post < post_limit {
             let Some(position) = self.queue.iter().position(|id| {
                 if self.running.contains_key(id) {
                     return false;
@@ -788,6 +819,7 @@ impl DownloadQueue {
             started.push(task);
         }
         if self.active < self.max_concurrent
+            && self.active_post < post_limit
             && cooldown > 0
             && self.queue.iter().any(|id| {
                 self.tasks.iter().any(|t| {
@@ -819,6 +851,7 @@ impl DownloadQueue {
         self.released.insert(id.to_string());
         self.post_held.insert(id.to_string());
         self.active_post += 1;
+        self.active_post_processing = self.active_post;
         if let Some(task) = self
             .tasks
             .iter()
@@ -831,12 +864,15 @@ impl DownloadQueue {
         }
         self.active = self.active.saturating_sub(1);
         self.emit("download-queue-changed", json!({}));
+        let started = self.pump(now);
+        self.pending_started.extend(started);
         true
     }
 
     pub fn finish_task(&mut self, id: &str, provider: &str, now: i64) {
         if self.post_held.remove(id) {
             self.active_post = self.active_post.saturating_sub(1);
+            self.active_post_processing = self.active_post;
         }
         if !self.released.remove(id) {
             if let Some(task) = self
@@ -869,6 +905,8 @@ impl DownloadQueue {
                 self.running_paths.remove(&path);
             }
         }
+        let started = self.pump(now);
+        self.pending_started.extend(started);
     }
 
     pub fn pause_all<F>(&mut self, now: i64, mut save: F) -> Result<usize, String>
@@ -1110,6 +1148,10 @@ impl DownloadQueue {
 
     pub fn post_processing_count(&self) -> usize {
         self.active_post
+    }
+
+    pub fn active_post_processing(&self) -> usize {
+        self.active_post_processing
     }
 
     pub fn has_pending_temporaries_for(&self, task: &Value) -> bool {
@@ -1425,5 +1467,72 @@ mod tests {
         assert_eq!(queue.tasks[0]["status"], "pending");
         assert!(queue.queue.contains(&"1".to_string()));
         assert!(queue.tasks[0].get("error").is_none());
+    }
+
+    #[test]
+    fn post_processing_backpressure_pauses_new_downloads_until_below_limit() {
+        let t = 10_000i64;
+        let tasks = vec![
+            pending_task("x1", "xifan:1", 1, "/tmp/x1.mp4"),
+            pending_task("x2", "xifan:2", 2, "/tmp/x2.mp4"),
+            pending_task("x3", "xifan:3", 3, "/tmp/x3.mp4"),
+            pending_task("x4", "xifan:4", 4, "/tmp/x4.mp4"),
+        ];
+        let mut queue = DownloadQueue::new(tasks, 3, json!({}), "/tmp");
+        assert_eq!(queue.max_concurrent_transcode, 1);
+        assert_eq!(max_post_processing_tasks(1), 2);
+        assert_eq!(max_post_processing_tasks(0), 2);
+        assert_eq!(max_post_processing_tasks(3), 4);
+        queue.set_max_concurrent_transcode(1);
+        queue.queue = vec!["x1".into(), "x2".into(), "x3".into(), "x4".into()];
+        let started = queue.pump(t);
+        assert_eq!(
+            started
+                .iter()
+                .map(|task| task["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["x1", "x2", "x3"]
+        );
+        // x1 finishes network transfer; x4 takes the freed download slot.
+        assert!(queue.release_network_slot("x1", "xifan", t));
+        assert_eq!(queue.post_processing_count(), 1);
+        assert_eq!(queue.active_count(), 3);
+        let started = queue.pump(t);
+        assert_eq!(
+            started
+                .iter()
+                .map(|task| task["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["x4"]
+        );
+        // A fifth task waits once two tasks are in post-processing.
+        let mut x5 = pending_task("x5", "xifan:5", 5, "/tmp/x5.mp4");
+        x5["status"] = json!("pending");
+        queue.tasks.push(x5);
+        queue.queue.push("x5".into());
+        assert!(queue.release_network_slot("x2", "xifan", t));
+        assert_eq!(queue.post_processing_count(), 2);
+        assert!(queue.pump(t).is_empty());
+        // Completing one post-processing task relieves backpressure.
+        queue.finish_task("x1", "xifan", t);
+        assert_eq!(queue.post_processing_count(), 1);
+        let started = queue.pump(t);
+        assert_eq!(
+            started
+                .iter()
+                .map(|task| task["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["x5"]
+        );
+        // Fast downloads cannot exceed the post-processing cap (max concurrent transcode = 1).
+        queue.finish_task("x2", "xifan", t);
+        queue.finish_task("x3", "xifan", t);
+        queue.finish_task("x4", "xifan", t);
+        queue.finish_task("x5", "xifan", t);
+        assert_eq!(queue.post_processing_count(), 0);
+        assert_eq!(queue.active_count(), 0);
+        // Raising the transcode concurrency raises the post-processing cap.
+        queue.set_max_concurrent_transcode(2);
+        assert_eq!(queue.post_processing_limit(), 3);
     }
 }

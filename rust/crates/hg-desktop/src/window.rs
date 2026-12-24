@@ -331,8 +331,8 @@ impl WindowController {
             WindowCreation {
                 layout: "landscape".to_string(),
                 bounds: initial_bounds,
-                min_width: 900.min(initial_bounds.width),
-                min_height: 620.min(initial_bounds.height),
+                min_width: 640.min(initial_bounds.width),
+                min_height: 440.min(initial_bounds.height),
                 restored: false,
             }
         }
@@ -522,8 +522,9 @@ impl WindowController {
                 };
                 fit_window_bounds(target_mode, current, area, previous)?
             };
-            let min_width = if target_mode == "portrait" { 420 } else { 900 };
-            win.set_minimum_size(min_width.min(bounds.width), 560.min(bounds.height));
+            let min_width = if target_mode == "portrait" { 340 } else { 640 };
+            let min_height = if target_mode == "portrait" { 480 } else { 440 };
+            win.set_minimum_size(min_width.min(bounds.width), min_height.min(bounds.height));
             self.suppress_layout_memory(1500);
             win.set_bounds(bounds);
             let mut state = self.state.lock().unwrap();
@@ -1095,8 +1096,8 @@ mod tests {
         .unwrap();
         assert_eq!(restored.layout, "landscape");
         assert_eq!(restored.x, normal.x);
-        assert_eq!(restored.min_width, 900);
-        assert_eq!(restored.min_height, 620);
+        assert_eq!(restored.min_width, 640);
+        assert_eq!(restored.min_height, 440);
         assert_eq!(screen.primary_lookups.load(Ordering::SeqCst), 0);
 
         // Unplug secondary display -> primary fallback.
@@ -1182,8 +1183,8 @@ mod tests {
         let creation = controller.restore_for_new_window();
         assert_eq!(creation.layout, "portrait");
         assert_eq!(creation.bounds.width, 520);
-        assert_eq!(creation.min_width, 420);
-        assert_eq!(creation.min_height, 560);
+        assert_eq!(creation.min_width, 340);
+        assert_eq!(creation.min_height, 480);
         assert!(creation.restored);
 
         // Small work area clamps complete restored window.
@@ -1221,8 +1222,8 @@ mod tests {
         .unwrap();
         assert_eq!(restored.width, 800);
         assert_eq!(restored.height, 575);
-        assert_eq!(restored.min_width, 800);
-        assert_eq!(restored.min_height, 575);
+        assert_eq!(restored.min_width, 640);
+        assert_eq!(restored.min_height, 440);
     }
 
     #[test]
@@ -1397,10 +1398,18 @@ mod tests {
         assert_eq!(controller.layout(), "portrait");
         let fitted = *window.bounds.lock().unwrap();
         assert!(fitted.height >= fitted.width || fitted.width < initial.width);
+        assert_eq!(
+            *window.minimum.lock().unwrap(),
+            (340.min(fitted.width), 480.min(fitted.height))
+        );
         let landscape = controller.set_window_layout("landscape");
         assert_eq!(landscape["success"], true);
         assert_eq!(controller.layout(), "landscape");
         assert_eq!(*window.bounds.lock().unwrap(), initial);
+        assert_eq!(
+            *window.minimum.lock().unwrap(),
+            (640.min(initial.width), 440.min(initial.height))
+        );
 
         // Immersive uses initial window bounds and keeps fullscreen/maximized active.
         let immersive = controller.set_window_layout("immersive");

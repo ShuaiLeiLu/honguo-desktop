@@ -92,6 +92,58 @@ pub struct DownloadState {
     pub clear_completed_open: bool,
     pub merge_error: String,
     pub last_unified_codec: String,
+    pub last_gpu_encoder: String,
+}
+
+/// Returns whether a GPU encoder option should be shown for `platform`.
+/// The currently saved encoder stays visible even when it is not native to the
+/// running platform (mirrors DM_GPU_CHOICES / downloadGpuOptionsForPlatform).
+pub(crate) fn gpu_encoder_visible(id: &str, platform: &str, current: &str) -> bool {
+    if id == current || id == "auto" {
+        return true;
+    }
+    match id {
+        "nvenc" | "qsv" => matches!(platform, "win32" | "linux"),
+        "amf" | "mf" => platform == "win32",
+        "videotoolbox" => platform == "darwin",
+        "vaapi" => platform == "linux",
+        _ => false,
+    }
+}
+
+pub(crate) fn normalize_download_encoder(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "nvenc" | "amf" | "qsv" | "mf" | "videotoolbox" | "vaapi" | "cpu" | "auto" => {
+            value.trim().to_ascii_lowercase()
+        }
+        _ => "auto".to_string(),
+    }
+}
+
+const DM_GPU_CHOICES: [(&str, &str); 7] = [
+    ("auto", "自动显卡"),
+    ("nvenc", "NVIDIA NVENC"),
+    ("amf", "AMD AMF"),
+    ("qsv", "Intel QSV"),
+    ("mf", "MediaFoundation"),
+    ("videotoolbox", "VideoToolbox"),
+    ("vaapi", "VAAPI"),
+];
+
+fn dm_gpu_label(id: &str) -> &'static str {
+    DM_GPU_CHOICES
+        .iter()
+        .find(|(value, _)| *value == id)
+        .map(|(_, label)| *label)
+        .unwrap_or("自动显卡")
+}
+
+fn dm_gpu_choices(platform: &str, current: &str) -> Vec<(&'static str, &'static str)> {
+    DM_GPU_CHOICES
+        .iter()
+        .filter(|(id, _)| gpu_encoder_visible(id, platform, current))
+        .copied()
+        .collect()
 }
 
 impl Default for DownloadState {
@@ -126,6 +178,7 @@ impl Default for DownloadState {
             clear_completed_open: false,
             merge_error: String::new(),
             last_unified_codec: "h264".into(),
+            last_gpu_encoder: "auto".into(),
         }
     }
 }
@@ -975,7 +1028,24 @@ impl HgGuiApp {
             self.downloads.last_unified_codec = normalized_codec.clone();
         }
         let unified_on = normalized_codec != "auto";
+        let normalized_encoder = normalize_download_encoder(
+            self.settings_value
+                .get("download_encoder")
+                .and_then(Value::as_str)
+                .unwrap_or("auto"),
+        );
+        if normalized_encoder != "cpu" {
+            self.downloads.last_gpu_encoder = normalized_encoder.clone();
+        }
+        let gpu_on = normalized_encoder != "cpu";
+        let info_platform = jstr(&self.app_info, "platform");
+        let gui_platform = if info_platform.is_empty() {
+            crate::util::platform().to_string()
+        } else {
+            info_platform
+        };
         let mut toggle_codec = false;
+        let mut encoder_change: Option<String> = None;
         let mut reload = false;
         let mut action: Option<(&'static str, Value)> = None;
         let mut delete_one: Option<(String, bool)> = None;
@@ -1103,6 +1173,51 @@ impl HgGuiApp {
                 ));
                 if codec_resp.clicked() {
                     toggle_codec = true;
+                }
+                if gui_platform != "android" {
+                    let gpu_resp = chip(ui, p, &translate("显卡加速"), gpu_on).on_hover_text(translate(
+                        if gpu_on {
+                            "已开启下载显卡加速：编码统一时优先使用 GPU 硬件编码，不可用时自动回退 CPU；点击可关闭并改用 CPU"
+                        } else {
+                            "已关闭下载显卡加速：编码统一时仅使用 CPU 软件编码；点击可开启显卡硬件编码加速"
+                        },
+                    ));
+                    if gpu_resp.clicked() {
+                        let next = if gpu_on {
+                            "cpu".to_string()
+                        } else if self.downloads.last_gpu_encoder != "cpu"
+                            && !self.downloads.last_gpu_encoder.is_empty()
+                        {
+                            self.downloads.last_gpu_encoder.clone()
+                        } else {
+                            "auto".to_string()
+                        };
+                        encoder_change = Some(next);
+                    }
+                    if gpu_on {
+                        let choices = dm_gpu_choices(&gui_platform, &normalized_encoder);
+                        let selected_label = choices
+                            .iter()
+                            .find(|(id, _)| *id == normalized_encoder)
+                            .map(|(_, label)| translate(label))
+                            .unwrap_or_else(|| translate("自动显卡"));
+                        egui::ComboBox::from_id_salt("download-gpu-encoder")
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                for (id, label) in choices {
+                                    if ui
+                                        .selectable_label(
+                                            normalized_encoder == id,
+                                            translate(label),
+                                        )
+                                        .clicked()
+                                        && normalized_encoder != id
+                                    {
+                                        encoder_change = Some(id.to_string());
+                                    }
+                                }
+                            });
+                    }
                 }
                 if chip(ui, p, "刷新", false).clicked() {
                     reload = true;
@@ -1255,6 +1370,55 @@ impl HgGuiApp {
                         err.as_str()
                     });
                     self.toast(translate("编码统一设置保存失败"));
+                }
+            }
+        }
+
+        if let Some(next) = encoder_change {
+            let previous = normalized_encoder.clone();
+            match self
+                .backend
+                .save_settings(&json!({"download_encoder": next}))
+            {
+                Ok(saved) => {
+                    let saved_raw = jstr(&saved, "download_encoder");
+                    let saved_encoder = if saved_raw.is_empty() {
+                        next.clone()
+                    } else {
+                        normalize_download_encoder(&saved_raw)
+                    };
+                    if saved_encoder != "cpu" {
+                        self.downloads.last_gpu_encoder = saved_encoder.clone();
+                    }
+                    if let Some(obj) = self.settings_value.as_object_mut() {
+                        obj.insert("download_encoder".into(), json!(saved_encoder));
+                    }
+                    if let Some(obj) = self.settings.draft.as_object_mut() {
+                        obj.insert("download_encoder".into(), json!(saved_encoder));
+                    }
+                    let label = translate(dm_gpu_label(&saved_encoder));
+                    let toast_text = if next == "cpu" {
+                        translate("已关闭显卡加速：下载编码改用 CPU 软件编码")
+                    } else {
+                        translate(&format!("已开启显卡加速（{label}）：不支持时自动回退 CPU"))
+                    };
+                    self.downloads.notice = toast_text.clone();
+                    self.downloads.error.clear();
+                    self.toast(toast_text);
+                }
+                Err(err) => {
+                    if let Some(obj) = self.settings_value.as_object_mut() {
+                        obj.insert("download_encoder".into(), json!(previous));
+                    }
+                    if let Some(obj) = self.settings.draft.as_object_mut() {
+                        obj.insert("download_encoder".into(), json!(previous));
+                    }
+                    self.downloads.error = translate(if err.is_empty() {
+                        "编码器设置保存失败"
+                    } else {
+                        err.as_str()
+                    });
+                    self.toast(translate("编码器设置保存失败"));
                 }
             }
         }

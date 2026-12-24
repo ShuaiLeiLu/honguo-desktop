@@ -43,6 +43,27 @@ pub const LANGUAGE_KEY: &str = "hongguo:language";
 pub const LAST_PAGE_KEY: &str = "hongguo:last-page";
 pub const SKIP_INTRO_KEY: &str = "hongguo:skip-intro";
 pub const SKIP_OUTRO_KEY: &str = "hongguo:skip-outro";
+pub const FALLBACK_VERSION: &str = "10.2.4";
+
+fn viewport_min_size(stealth: bool, layout: &str) -> egui::Vec2 {
+    if stealth {
+        egui::vec2(260.0, 320.0)
+    } else if layout == "portrait" {
+        egui::vec2(340.0, 480.0)
+    } else {
+        egui::vec2(640.0, 440.0)
+    }
+}
+
+fn viewport_window_size(stealth: bool, layout: &str) -> egui::Vec2 {
+    if stealth {
+        egui::vec2(400.0, 600.0)
+    } else if layout == "portrait" {
+        egui::vec2(480.0, 860.0)
+    } else {
+        egui::vec2(1480.0, 760.0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Page {
@@ -343,7 +364,7 @@ impl HgGuiApp {
         let info_version = {
             let version = jstr(&app_info, "version");
             if version.trim().is_empty() {
-                "10.1.0".to_string()
+                FALLBACK_VERSION.to_string()
             } else {
                 version.trim().to_string()
             }
@@ -1529,6 +1550,12 @@ impl HgGuiApp {
         let mut open_settings = false;
         let mut back_clicked = false;
         let mut open_update = false;
+        let mut stealth_clicked = false;
+        let show_mini_window = matches!(self.page, Page::Player | Page::Immersive);
+        let mini_window_label = crate::pages::translate("小窗模式");
+        let mini_window_hover = crate::pages::translate(
+            "小窗置顶播放并在支持的系统上跨虚拟桌面可见；鼠标移开时暂停隐藏，移回继续；Esc 退出",
+        );
         egui::TopBottomPanel::top("hg-toolbar")
             .exact_height(TOOLBAR_HEIGHT)
             .frame(
@@ -1616,6 +1643,17 @@ impl HgGuiApp {
                         {
                             theme_clicked = true;
                         }
+                        if show_mini_window
+                            && ui
+                                .add(
+                                    egui::Button::new(RichText::new(&mini_window_label).size(11.0))
+                                        .frame(false),
+                                )
+                                .on_hover_text(&mini_window_hover)
+                                .clicked()
+                        {
+                            stealth_clicked = true;
+                        }
                     });
                 });
             });
@@ -1648,6 +1686,52 @@ impl HgGuiApp {
         }
         if open_update {
             cmds.push(Cmd::OpenSettings(SettingsSection::Update));
+        }
+        if stealth_clicked {
+            let mut state = if self.desktop_state_cache.is_object() {
+                self.desktop_state_cache.clone()
+            } else {
+                self.backend.desktop_action("state", &json!({}))
+            };
+            let current = jbool(&state, "stealthMode", false);
+            let next = !current;
+            let result = self
+                .backend
+                .desktop_action("stealth_mode", &json!({"enabled": next}));
+            if result.get("success") == Some(&Value::Bool(true)) {
+                let applied = jbool(&result, "stealthMode", next);
+                if !state.is_object() {
+                    state = json!({"success": true});
+                }
+                if let Some(obj) = state.as_object_mut() {
+                    obj.insert("stealthMode".into(), json!(applied));
+                    obj.insert("success".into(), json!(true));
+                }
+                self.desktop_state_cache = state;
+                if !self.player.floating {
+                    let layout = jstr(&self.desktop_state_cache, "windowLayout");
+                    let on_top = applied || jbool(&self.desktop_state_cache, "alwaysOnTop", false);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(viewport_min_size(
+                        applied, &layout,
+                    )));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(viewport_window_size(
+                        applied, &layout,
+                    )));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if on_top {
+                        egui::WindowLevel::AlwaysOnTop
+                    } else {
+                        egui::WindowLevel::Normal
+                    }));
+                }
+            } else {
+                let raw = jstr(&result, "error");
+                let message = if raw.trim().is_empty() {
+                    crate::pages::translate("小窗切换失败，请重试")
+                } else {
+                    crate::pages::translate(&raw)
+                };
+                self.toast(message);
+            }
         }
     }
 
@@ -1692,23 +1776,19 @@ impl HgGuiApp {
         let prev_stealth = jbool(&prev, "stealthMode", false);
         let layout = jstr(&state, "windowLayout");
         let prev_layout = jstr(&prev, "windowLayout");
-        if self.viewport_ready && stealth != prev_stealth && !self.player.floating {
-            let size = if stealth {
-                egui::vec2(400.0, 600.0)
-            } else if layout == "portrait" {
-                egui::vec2(480.0, 860.0)
-            } else {
-                egui::vec2(1480.0, 760.0)
-            };
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-        } else if self.viewport_ready && layout != prev_layout && !self.player.floating && !stealth
-        {
-            let size = if layout == "portrait" {
-                egui::vec2(480.0, 860.0)
-            } else {
-                egui::vec2(1480.0, 760.0)
-            };
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        if !self.viewport_ready && !self.player.floating {
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(viewport_min_size(
+                stealth, &layout,
+            )));
+        }
+        let viewport_resize = stealth != prev_stealth || (layout != prev_layout && !stealth);
+        if self.viewport_ready && viewport_resize && !self.player.floating {
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(viewport_min_size(
+                stealth, &layout,
+            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(viewport_window_size(
+                stealth, &layout,
+            )));
         }
         if stealth && !self.player.floating {
             // Wake region: interaction is allowed only inside the configured
@@ -2030,7 +2110,7 @@ impl HgGuiApp {
     pub(crate) fn current_version(&self) -> String {
         let version = jstr(&self.app_info, "version");
         if version.trim().is_empty() {
-            "10.1.0".to_string()
+            FALLBACK_VERSION.to_string()
         } else {
             version.trim().to_string()
         }
@@ -2600,14 +2680,24 @@ mod tests {
     }
 
     fn click_rendered_text(app: &mut HgGuiApp, ctx: &Context, needle: &str) {
-        let _ = render(app, ctx, 1280.0, 800.0);
-        let out = render(app, ctx, 1280.0, 800.0);
+        click_rendered_text_sized(app, ctx, needle, 1280.0, 800.0);
+    }
+
+    fn click_rendered_text_sized(
+        app: &mut HgGuiApp,
+        ctx: &Context,
+        needle: &str,
+        width: f32,
+        height: f32,
+    ) {
+        let _ = render(app, ctx, width, height);
+        let out = render(app, ctx, width, height);
         let pos = find_rendered_text_pos(&out, needle)
             .unwrap_or_else(|| panic!("text {needle:?} not found in rendered UI"));
-        let mut input = raw_input(1280.0, 800.0);
+        let mut input = raw_input(width, height);
         input.events.push(Event::PointerMoved(pos));
         let _ = ctx.run(input, |ctx| app.render_ui(ctx));
-        let mut input = raw_input(1280.0, 800.0);
+        let mut input = raw_input(width, height);
         input.events.push(Event::PointerMoved(pos));
         input.events.push(Event::PointerButton {
             pos,
@@ -2616,7 +2706,7 @@ mod tests {
             modifiers: Modifiers::NONE,
         });
         let _ = ctx.run(input, |ctx| app.render_ui(ctx));
-        let mut input = raw_input(1280.0, 800.0);
+        let mut input = raw_input(width, height);
         input.events.push(Event::PointerMoved(pos));
         input.events.push(Event::PointerButton {
             pos,
@@ -2775,5 +2865,208 @@ mod tests {
         let out = render(&mut app, &ctx, 1280.0, 800.0);
         assert!(app.error_boundary.is_none());
         let _ = out;
+    }
+
+    #[test]
+    fn version_fallback_uses_v10_2_4() {
+        assert_eq!(FALLBACK_VERSION, "10.2.4");
+        let mut app = demo_app();
+        app.app_info["version"] = json!("");
+        assert_eq!(app.current_version(), "10.2.4");
+        app.app_info["version"] = json!("10.2.4");
+        assert_eq!(app.current_version(), "10.2.4");
+    }
+
+    #[test]
+    fn download_manager_gpu_acceleration_toggle_and_encoder_selector() {
+        let mut app = demo_app();
+        let ctx = Context::default();
+        app.page = Page::Downloads;
+        let out = render(&mut app, &ctx, 1280.0, 800.0);
+        assert!(app.error_boundary.is_none());
+        let texts = rendered_texts(&out);
+        let switch_label = crate::pages::translate("显卡加速");
+        assert!(
+            texts.iter().any(|t| t.contains(&switch_label)),
+            "GPU switch missing: {texts:?}"
+        );
+        let auto_label = crate::pages::translate("自动显卡");
+        assert!(
+            texts.iter().any(|t| t.contains(&auto_label)),
+            "default GPU encoder selector missing: {texts:?}"
+        );
+
+        // Turning the switch off persists "cpu" and keeps the last GPU encoder.
+        click_rendered_text(&mut app, &ctx, &switch_label);
+        assert_eq!(app.backend.settings()["download_encoder"], "cpu");
+        assert_eq!(app.settings_value["download_encoder"], "cpu");
+        assert_eq!(app.settings.draft["download_encoder"], "cpu");
+        assert_eq!(app.downloads.last_gpu_encoder, "auto");
+        let expected_off = crate::pages::translate("已关闭显卡加速：下载编码改用 CPU 软件编码");
+        assert_eq!(app.downloads.notice, expected_off);
+        let out = render(&mut app, &ctx, 1280.0, 800.0);
+        let texts = rendered_texts(&out);
+        assert!(
+            !texts.iter().any(|t| t.contains(&auto_label)),
+            "GPU encoder selector should hide while disabled"
+        );
+
+        // Turning it back on restores the remembered GPU encoder ("auto").
+        click_rendered_text(&mut app, &ctx, &switch_label);
+        assert_eq!(app.backend.settings()["download_encoder"], "auto");
+        assert_eq!(app.settings_value["download_encoder"], "auto");
+        assert_eq!(app.downloads.last_gpu_encoder, "auto");
+
+        // The platform-filtered ComboBox renders on Linux and persists a specific encoder.
+        let nvenc_label = crate::pages::translate("NVIDIA NVENC");
+        if crate::util::platform() == "linux" || crate::util::platform() == "win32" {
+            click_rendered_text(&mut app, &ctx, &auto_label);
+            let out = render(&mut app, &ctx, 1280.0, 800.0);
+            let texts = rendered_texts(&out);
+            assert!(
+                texts.iter().any(|t| t.contains(&nvenc_label)),
+                "NVENC option missing from GPU encoder selector: {texts:?}"
+            );
+            click_rendered_text(&mut app, &ctx, &nvenc_label);
+            assert_eq!(app.backend.settings()["download_encoder"], "nvenc");
+            assert_eq!(app.settings_value["download_encoder"], "nvenc");
+            assert_eq!(app.settings.draft["download_encoder"], "nvenc");
+            assert_eq!(app.downloads.last_gpu_encoder, "nvenc");
+            let expected_on = crate::pages::translate(&format!(
+                "已开启显卡加速（{nvenc_label}）：不支持时自动回退 CPU"
+            ));
+            assert_eq!(app.downloads.notice, expected_on);
+
+            // Disabling and re-enabling restores the remembered "nvenc".
+            click_rendered_text(&mut app, &ctx, &switch_label);
+            assert_eq!(app.backend.settings()["download_encoder"], "cpu");
+            click_rendered_text(&mut app, &ctx, &switch_label);
+            assert_eq!(app.backend.settings()["download_encoder"], "nvenc");
+            assert_eq!(app.downloads.last_gpu_encoder, "nvenc");
+        }
+        assert!(app.error_boundary.is_none());
+    }
+
+    #[test]
+    fn settings_download_gpu_controls_detection_and_instant_fast_conversion() {
+        let mut app = demo_app();
+        let ctx = Context::default();
+        app.page = Page::Settings;
+        app.settings.section = SettingsSection::Basic;
+        let width = 1280.0;
+        let height = 1600.0;
+        let out = render(&mut app, &ctx, width, height);
+        assert!(app.error_boundary.is_none());
+        let texts = rendered_texts(&out);
+        for needle in [
+            "下载显卡加速（GPU 编码）",
+            "开启下载显卡加速",
+            "下载显卡编码器",
+            "检测显卡编码器",
+            "播放兼容与 ByteVC2 转换使用显卡加速",
+        ] {
+            let translated = crate::pages::translate(needle);
+            assert!(
+                texts.iter().any(|t| t.contains(&translated)),
+                "missing settings GPU text {needle:?}: {texts:?}"
+            );
+        }
+        let auto_label = crate::pages::translate("自动（优先可用显卡，不可用时回退 CPU）");
+        assert!(texts.iter().any(|t| t.contains(&auto_label)));
+
+        // Hardware encoder detection action populates the available encoder summary.
+        let detect_label = crate::pages::translate("检测显卡编码器");
+        click_rendered_text_sized(&mut app, &ctx, &detect_label, width, height);
+        assert!(app.settings.hw_detect_error.is_empty());
+        let detection = app
+            .settings
+            .hw_detect_result
+            .clone()
+            .expect("detection result populated");
+        assert_eq!(detection["success"], true);
+        assert_eq!(detection["cached"], false);
+        let out = render(&mut app, &ctx, width, height);
+        let texts = rendered_texts(&out);
+        let summary_prefix = crate::pages::translate("本机可用显卡编码器：");
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains(&summary_prefix) && t.contains("NVIDIA NVENC")),
+            "detection summary missing: {texts:?}"
+        );
+
+        // Instant fast_conversion switch saves immediately and rolls back toggles.
+        let fast_label = crate::pages::translate("播放兼容与 ByteVC2 转换使用显卡加速");
+        click_rendered_text_sized(&mut app, &ctx, &fast_label, width, height);
+        assert_eq!(app.backend.settings()["fast_conversion"], true);
+        assert_eq!(app.settings_value["fast_conversion"], true);
+        assert_eq!(app.settings.draft["fast_conversion"], true);
+        click_rendered_text_sized(&mut app, &ctx, &fast_label, width, height);
+        assert_eq!(app.backend.settings()["fast_conversion"], false);
+        assert_eq!(app.settings_value["fast_conversion"], false);
+        assert_eq!(app.settings.draft["fast_conversion"], false);
+
+        // Instant download_encoder switch persists immediately.
+        let gpu_label = crate::pages::translate("开启下载显卡加速");
+        click_rendered_text_sized(&mut app, &ctx, &gpu_label, width, height);
+        assert_eq!(app.backend.settings()["download_encoder"], "cpu");
+        assert_eq!(app.settings_value["download_encoder"], "cpu");
+        assert_eq!(app.settings.draft["download_encoder"], "cpu");
+        click_rendered_text_sized(&mut app, &ctx, &gpu_label, width, height);
+        assert_eq!(app.backend.settings()["download_encoder"], "auto");
+        assert_eq!(app.settings_value["download_encoder"], "auto");
+
+        // Picking a platform encoder persists and regular Save preserves it.
+        if crate::util::platform() == "linux" || crate::util::platform() == "win32" {
+            let nvenc_label = crate::pages::translate("NVIDIA 显卡（NVENC）");
+            click_rendered_text_sized(&mut app, &ctx, &auto_label, width, height);
+            click_rendered_text_sized(&mut app, &ctx, &nvenc_label, width, height);
+            assert_eq!(app.backend.settings()["download_encoder"], "nvenc");
+            assert_eq!(app.settings_value["download_encoder"], "nvenc");
+            assert_eq!(app.settings.draft["download_encoder"], "nvenc");
+            let mut cmds = Vec::new();
+            app.save_settings_draft(&mut cmds);
+            assert!(
+                app.settings.error.is_empty(),
+                "save error: {}",
+                app.settings.error
+            );
+            assert_eq!(app.backend.settings()["download_encoder"], "nvenc");
+        }
+        assert!(app.error_boundary.is_none());
+    }
+
+    #[test]
+    fn toolbar_shows_mini_window_on_player_and_immersive() {
+        let mut app = demo_app();
+        let ctx = Context::default();
+        let label = crate::pages::translate("小窗模式");
+        for page in [Page::Player, Page::Immersive] {
+            app.page = page;
+            let out = render(&mut app, &ctx, 1280.0, 800.0);
+            assert!(!out.shapes.is_empty(), "page {page:?} rendered no shapes");
+            assert!(
+                app.error_boundary.is_none(),
+                "page {page:?} hit error boundary: {:?}",
+                app.error_boundary
+            );
+            let texts = rendered_texts(&out);
+            assert!(
+                texts.iter().any(|t| t.contains(&label)),
+                "mini window button missing on {page:?}: {texts:?}"
+            );
+        }
+
+        // Browse does not show the mini window button.
+        app.page = Page::Browse;
+        let out = render(&mut app, &ctx, 1280.0, 800.0);
+        let texts = rendered_texts(&out);
+        assert!(!texts.iter().any(|t| t.contains(&label)));
+
+        // Clicking the button toggles stealth mode and syncs the desktop state cache.
+        app.page = Page::Player;
+        click_rendered_text(&mut app, &ctx, &label);
+        assert_eq!(app.desktop_state_cache["stealthMode"], true);
+        assert!(app.error_boundary.is_none());
     }
 }

@@ -355,6 +355,49 @@ fn is_inside_media_root(root: Option<&Path>, target: &Path) -> bool {
     target == root || target.starts_with(&root)
 }
 
+/// Validate the `open-export-folder` target from `main.js`: only real
+/// directories inside the media root or a recently recorded export directory
+/// may be opened, and symlinks or traversal outside those roots are rejected.
+pub fn validate_export_folder(
+    dir_path: &str,
+    media_root: &Path,
+    known_export_dirs: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let trimmed = dir_path.trim();
+    if trimmed.is_empty() {
+        return Err("缺少文件夹路径".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("路径包含非法字符".to_string());
+    }
+    let raw = Path::new(trimmed);
+    if !raw.is_absolute()
+        || raw
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("只能打开下载目录中的文件夹".to_string());
+    }
+    let resolved = resolve_shell_path(trimmed)?;
+    let known = known_export_dirs.iter().any(|dir| {
+        resolve_shell_path(&dir.to_string_lossy())
+            .map(|candidate| candidate == resolved)
+            .unwrap_or(false)
+    });
+    if !known && !is_inside_media_root(Some(media_root), &resolved) {
+        return Err("只能打开下载目录中的文件夹".to_string());
+    }
+    if !resolved.exists() {
+        return Err("文件夹不存在，可能已被移动或删除".to_string());
+    }
+    let metadata = std::fs::symlink_metadata(&resolved)
+        .map_err(|_| "文件夹不存在，可能已被移动或删除".to_string())?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+        return Err("目标不是有效的文件夹".to_string());
+    }
+    Ok(resolved)
+}
+
 pub struct ShellService {
     backend: Arc<dyn ShellBackend>,
 }
@@ -1498,6 +1541,95 @@ mod tests {
                 service.show_in_folder(&link.to_string_lossy(), Some(&media_root), &recorded_none);
             assert_eq!(result["success"], false);
             assert_eq!(result["error"], "路径不存在");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn validates_export_folder_targets() {
+        let root = temp_dir("export-folder");
+        let media_root = root.join("media");
+        let inside = media_root.join("show");
+        let outside = root.join("outside");
+        let known = root.join("known-export");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&known).unwrap();
+        let file = inside.join("ep1.mp4");
+        std::fs::write(&file, b"x").unwrap();
+
+        assert_eq!(
+            validate_export_folder("", &media_root, &[]).unwrap_err(),
+            "缺少文件夹路径"
+        );
+        assert_eq!(
+            validate_export_folder("   ", &media_root, &[]).unwrap_err(),
+            "缺少文件夹路径"
+        );
+        assert!(validate_export_folder("relative/path", &media_root, &[]).is_err());
+        let traversal = format!("{}/show/../show", media_root.to_string_lossy());
+        assert_eq!(
+            validate_export_folder(&traversal, &media_root, &[]).unwrap_err(),
+            "只能打开下载目录中的文件夹"
+        );
+        let nul = format!("{}/show\0", media_root.to_string_lossy());
+        assert!(validate_export_folder(&nul, &media_root, &[]).is_err());
+        assert_eq!(
+            validate_export_folder(&outside.to_string_lossy(), &media_root, &[]).unwrap_err(),
+            "只能打开下载目录中的文件夹"
+        );
+        let missing = media_root.join("gone");
+        assert_eq!(
+            validate_export_folder(&missing.to_string_lossy(), &media_root, &[]).unwrap_err(),
+            "文件夹不存在，可能已被移动或删除"
+        );
+        assert_eq!(
+            validate_export_folder(&file.to_string_lossy(), &media_root, &[]).unwrap_err(),
+            "目标不是有效的文件夹"
+        );
+        let resolved_inside =
+            validate_export_folder(&inside.to_string_lossy(), &media_root, &[]).unwrap();
+        assert_eq!(
+            resolved_inside,
+            resolve_shell_path(&inside.to_string_lossy()).unwrap()
+        );
+        let resolved_root =
+            validate_export_folder(&media_root.to_string_lossy(), &media_root, &[]).unwrap();
+        assert_eq!(
+            resolved_root,
+            resolve_shell_path(&media_root.to_string_lossy()).unwrap()
+        );
+        let resolved_known = validate_export_folder(
+            &known.to_string_lossy(),
+            &media_root,
+            std::slice::from_ref(&known),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved_known,
+            resolve_shell_path(&known.to_string_lossy()).unwrap()
+        );
+
+        #[cfg(unix)]
+        {
+            let link = root.join("linked");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert_eq!(
+                validate_export_folder(
+                    &link.to_string_lossy(),
+                    &media_root,
+                    std::slice::from_ref(&link)
+                )
+                .unwrap_err(),
+                "目标不是有效的文件夹"
+            );
+            let inside_link = media_root.join("inside-link");
+            std::os::unix::fs::symlink(&outside, &inside_link).unwrap();
+            assert_eq!(
+                validate_export_folder(&inside_link.to_string_lossy(), &media_root, &[])
+                    .unwrap_err(),
+                "目标不是有效的文件夹"
+            );
         }
         let _ = std::fs::remove_dir_all(root);
     }

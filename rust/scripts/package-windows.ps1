@@ -10,7 +10,7 @@ if (-not $Version) {
   if ($cargoText -match '(?m)^\s*version\s*=\s*"([^"]+)"') {
     $Version = ($Matches[1] -replace '\.0$','')
   } else {
-    $Version = "10.1"
+    $Version = "10.2.4"
   }
 }
 $Binary = if ($env:HG_BINARY) { $env:HG_BINARY } else { Join-Path $RustDir "target\release\hg-gui.exe" }

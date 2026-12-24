@@ -70,6 +70,9 @@ pub fn is_public_address(address: &str) -> bool {
     match address.parse::<IpAddr>() {
         Ok(IpAddr::V4(ip)) => is_public_address_ipv4(ip),
         Ok(IpAddr::V6(ip)) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_public_address_ipv4(v4);
+            }
             // globalV6 = 2000::/3 and ::ffff:0:0/96
             let global = v6_in(Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0), 3, ip)
                 || v6_in(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96, ip);
@@ -420,6 +423,84 @@ fn system_resolve(hostname: &str, port: u16) -> Result<Vec<ResolvedAddress>, Str
     Ok(results)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostEntry {
+    scheme: String,
+    origin: String,
+    downgraded: bool,
+}
+
+/// Fake-IP system DNS answers may be replaced by trusted public DNS only when
+/// every answer is either Fake-IP or public and the chain never downgraded
+/// HTTPS to HTTP.
+pub fn should_use_fake_ip_fallback(addresses: &[ResolvedAddress], downgraded: bool) -> bool {
+    !addresses.is_empty()
+        && addresses.iter().any(|a| is_fake_address(&a.address))
+        && addresses
+            .iter()
+            .all(|a| is_fake_address(&a.address) || is_public_address(&a.address))
+        && !downgraded
+}
+
+/// Validate a system DNS answer for a guarded media host. Mirrors the
+/// `lookup` decision in `webMediaRequestOptions` while allowing tests to
+/// inject offline resolvers.
+pub fn lookup_checked_addresses<S, P>(
+    hostname: &str,
+    port: u16,
+    target_known: bool,
+    downgraded: bool,
+    system_resolver: S,
+    public_resolver: P,
+) -> Result<Vec<ResolvedAddress>, String>
+where
+    S: FnOnce(&str, u16) -> Result<Vec<ResolvedAddress>, String>,
+    P: FnOnce(&str) -> Result<Vec<ResolvedAddress>, String>,
+{
+    let addresses = system_resolver(hostname, port)?;
+    if target_known
+        && addresses
+            .iter()
+            .any(|item| !is_public_address(&item.address))
+    {
+        if should_use_fake_ip_fallback(&addresses, downgraded) {
+            return public_resolver(hostname);
+        }
+        return Err(BLOCKED_MEDIA_MESSAGE.to_string());
+    }
+    Ok(addresses)
+}
+
+fn validate_host_redirect(
+    hosts: &mut HashMap<String, HostEntry>,
+    url: &str,
+    base_url: &str,
+    redirects: usize,
+    host: &str,
+) -> Result<(), String> {
+    if redirects > 0 && !is_public_media_url(url) {
+        return Err(BLOCKED_MEDIA_MESSAGE.to_string());
+    }
+    let parsed = Url::parse(url).map_err(|_| BLOCKED_MEDIA_MESSAGE.to_string())?;
+    let base = Url::parse(base_url).map_err(|_| BLOCKED_MEDIA_MESSAGE.to_string())?;
+    let prev_host = base.host_str().unwrap_or("").to_lowercase();
+    let prev_entry = hosts.get(&prev_host);
+    let prev_scheme = prev_entry
+        .map(|entry| entry.scheme.as_str())
+        .unwrap_or_else(|| base.scheme());
+    let downgraded = prev_entry.map(|entry| entry.downgraded).unwrap_or(false)
+        || (prev_scheme == "https" && parsed.scheme() == "http");
+    hosts.insert(
+        host.to_lowercase(),
+        HostEntry {
+            scheme: parsed.scheme().to_string(),
+            origin: parsed.origin().ascii_serialization(),
+            downgraded,
+        },
+    );
+    Ok(())
+}
+
 /// Validate a public media request/redirect chain and pin connections to
 /// checked public addresses. Mirrors `webMediaRequestOptions` in
 /// `src/native/web-media-guard.js`.
@@ -436,45 +517,35 @@ pub fn guarded_media_request(
     {
         return Err(BLOCKED_MEDIA_MESSAGE.to_string());
     }
-    let hosts: Arc<Mutex<HashMap<String, (String, String)>>> = Arc::new(Mutex::new(HashMap::new()));
+    let hosts: Arc<Mutex<HashMap<String, HostEntry>>> = Arc::new(Mutex::new(HashMap::new()));
     {
         let mut map = hosts.lock().unwrap_or_else(|p| p.into_inner());
         map.insert(
             initial.host_str().unwrap_or("").to_lowercase(),
-            (
-                initial.scheme().to_string(),
-                initial.origin().ascii_serialization(),
-            ),
+            HostEntry {
+                scheme: initial.scheme().to_string(),
+                origin: initial.origin().ascii_serialization(),
+                downgraded: false,
+            },
         );
     }
     let hosts_for_validate = hosts.clone();
     let hosts_for_resolve = hosts.clone();
-    let validate = move |url: &str, _base: &str, redirects: usize, host: &str| {
-        if redirects > 0 && !is_public_media_url(url) {
-            return Err(BLOCKED_MEDIA_MESSAGE.to_string());
-        }
-        let parsed = Url::parse(url).map_err(|_| BLOCKED_MEDIA_MESSAGE.to_string())?;
+    let validate = move |url: &str, base: &str, redirects: usize, host: &str| {
         let mut map = hosts_for_validate.lock().unwrap_or_else(|p| p.into_inner());
-        map.insert(
-            host.to_lowercase(),
-            (
-                parsed.scheme().to_string(),
-                parsed.origin().ascii_serialization(),
-            ),
-        );
-        Ok(())
+        validate_host_redirect(&mut map, url, base, redirects, host)
     };
     let resolve = move |host: &str, port: u16| {
         let map = hosts_for_resolve.lock().unwrap_or_else(|p| p.into_inner());
         let entry = map.get(&host.to_lowercase()).cloned();
         let official = entry
             .as_ref()
-            .map(|(_, origin)| origin == "https://hongguoduanju.com")
+            .map(|entry| entry.origin == "https://hongguoduanju.com")
             .unwrap_or(false);
-        let scheme = entry
+        let downgraded = entry
             .as_ref()
-            .map(|(scheme, _)| scheme.clone())
-            .unwrap_or_else(|| "https".to_string());
+            .map(|entry| entry.downgraded)
+            .unwrap_or(false);
         let trusted = if official && trusted_official_dns {
             let addresses = resolve_public_addresses(host)?;
             if addresses.iter().any(|a| a.family == 6) {
@@ -482,25 +553,14 @@ pub fn guarded_media_request(
             }
             addresses
         } else {
-            let addresses = match system_resolve(host, port) {
-                Ok(addresses) => addresses,
-                Err(error) => return Err(error),
-            };
-            let target_known = entry.is_some();
-            if target_known
-                && addresses
-                    .iter()
-                    .any(|item| !is_public_address(&item.address))
-            {
-                let fake_only = addresses.iter().all(|item| is_fake_address(&item.address));
-                if fake_only && scheme == "https" {
-                    resolve_public_addresses(host)?
-                } else {
-                    return Err(BLOCKED_MEDIA_MESSAGE.to_string());
-                }
-            } else {
-                addresses
-            }
+            lookup_checked_addresses(
+                host,
+                port,
+                entry.is_some(),
+                downgraded,
+                system_resolve,
+                resolve_public_addresses,
+            )?
         };
         let mut sockets = Vec::new();
         for address in trusted {
@@ -595,5 +655,106 @@ mod tests {
         assert!(!is_trusted_official_url(
             "https://hongguoduanju.com.evil.test/"
         ));
+    }
+
+    fn resolved(pairs: &[(&str, u8)]) -> Vec<ResolvedAddress> {
+        pairs
+            .iter()
+            .map(|(address, family)| ResolvedAddress {
+                address: (*address).to_string(),
+                family: *family,
+            })
+            .collect()
+    }
+
+    fn fallback_for(
+        addresses: &[ResolvedAddress],
+        downgraded: bool,
+    ) -> Result<Vec<ResolvedAddress>, String> {
+        lookup_checked_addresses(
+            "media.example",
+            443,
+            true,
+            downgraded,
+            |_, _| Ok(addresses.to_vec()),
+            |_| Ok(resolved(&[("8.8.8.8", 4)])),
+        )
+    }
+
+    #[test]
+    fn fake_ip_fallback_handles_dual_stack_and_mapped_ranges() {
+        for addresses in [
+            resolved(&[("198.18.14.190", 4), ("240e:1234::1", 6)]),
+            resolved(&[("198.18.14.190", 4), ("fc00::42", 6)]),
+            resolved(&[("fc00::42", 6)]),
+            resolved(&[("::ffff:198.18.14.190", 6)]),
+        ] {
+            assert!(should_use_fake_ip_fallback(&addresses, false));
+            assert_eq!(
+                fallback_for(&addresses, false).unwrap()[0].address,
+                "8.8.8.8"
+            );
+        }
+    }
+
+    #[test]
+    fn fake_ip_fallback_allows_initial_http_but_rejects_https_to_http_downgrade() {
+        let fake = resolved(&[("198.18.14.190", 4)]);
+        let mut hosts = HashMap::new();
+        hosts.insert(
+            "media.example".to_string(),
+            HostEntry {
+                scheme: "http".to_string(),
+                origin: "http://media.example".to_string(),
+                downgraded: false,
+            },
+        );
+        validate_host_redirect(
+            &mut hosts,
+            "http://media.example/a",
+            "http://media.example/a",
+            0,
+            "media.example",
+        )
+        .unwrap();
+        assert!(!hosts["media.example"].downgraded);
+        assert_eq!(fallback_for(&fake, false).unwrap()[0].address, "8.8.8.8");
+
+        let mut official = HashMap::new();
+        official.insert(
+            "hongguoduanju.com".to_string(),
+            HostEntry {
+                scheme: "https".to_string(),
+                origin: "https://hongguoduanju.com".to_string(),
+                downgraded: false,
+            },
+        );
+        validate_host_redirect(
+            &mut official,
+            "http://hongguoduanju.com/b",
+            "https://hongguoduanju.com/a",
+            1,
+            "hongguoduanju.com",
+        )
+        .unwrap();
+        assert!(official["hongguoduanju.com"].downgraded);
+        assert!(!should_use_fake_ip_fallback(&fake, true));
+        assert_eq!(
+            fallback_for(&fake, true).unwrap_err(),
+            BLOCKED_MEDIA_MESSAGE
+        );
+    }
+
+    #[test]
+    fn fake_ip_fallback_still_rejects_mixed_private_answers() {
+        for private in ["192.168.1.1", "127.0.0.1", "10.0.0.1", "fd00::1"] {
+            let family = if private.contains(':') { 6 } else { 4 };
+            let addresses = resolved(&[("198.18.14.190", 4), (private, family)]);
+            assert!(!should_use_fake_ip_fallback(&addresses, false));
+            assert_eq!(
+                fallback_for(&addresses, false).unwrap_err(),
+                BLOCKED_MEDIA_MESSAGE
+            );
+        }
     }
 }

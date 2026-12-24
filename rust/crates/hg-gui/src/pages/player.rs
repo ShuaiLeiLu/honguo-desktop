@@ -3,22 +3,184 @@
 //! dialog, series picker, season prompt and confirm dialogs.
 
 use crate::app::{Cmd, HgGuiApp, Page};
-use crate::media::{AudioControl, Frame, MediaEngine, VideoStream};
+use crate::media::{AudioControl, Frame, VideoStream};
 use crate::models::{online_quality_label, ONLINE_QUALITY_OPTIONS};
 use crate::pages::translate;
 use crate::pages::{
-    badge, caption, card_frame, chip, danger_button, muted, page_header, primary_button,
-    progress_bar, section_title, status_badge, text_field,
+    badge, caption, card_frame, chip, muted, primary_button, progress_bar, section_title,
+    text_field,
 };
 use crate::player::{
-    picture_mode_hint, picture_mode_label, ClockSyncAction, PlaybackStatus, PlayerState,
+    picture_mode_hint, picture_mode_label, CleanupReport, ClockSyncAction, GroupMovieClipInfo,
+    PlaybackStatus, PlayerState,
 };
 use crate::theme::Palette;
-use crate::util::{format_bytes, format_time, jarr, ji64, jstr, now_ms, truncate_chars};
+use crate::util::{
+    as_i64_value, format_bytes, format_time, jarr, jbool, ji64, jstr, jstr_at, now_ms,
+    truncate_chars,
+};
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, TextureOptions, Vec2};
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_request_id(prefix: &str) -> String {
+    let tick = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{}-{tick}", now_ms())
+}
+
+pub(crate) fn is_hongguo_numeric_series(series_id: &str) -> bool {
+    let trimmed = series_id.trim();
+    (6..=30).contains(&trimmed.len()) && trimmed.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+pub(crate) fn parse_group_size(text: &str) -> Option<usize> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value = trimmed.parse::<usize>().ok()?;
+    (value >= 2).then_some(value)
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TextExportUiState {
+    pub request_id: String,
+    pub label: String,
+    pub status: String,
+    pub done: i64,
+    pub total: i64,
+    pub percent: i64,
+    pub vid_index: Option<i64>,
+    pub items: i64,
+    pub directory: String,
+    pub message: String,
+    pub last_poll_ms: i64,
+}
+
+impl TextExportUiState {
+    pub fn new(request_id: impl Into<String>, label: impl Into<String>, total: i64) -> Self {
+        Self {
+            request_id: request_id.into(),
+            label: label.into(),
+            status: "running".into(),
+            done: 0,
+            total: total.max(0),
+            percent: 0,
+            vid_index: None,
+            items: 0,
+            directory: String::new(),
+            message: String::new(),
+            last_poll_ms: 0,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self.status.as_str(), "running" | "paused")
+    }
+
+    pub fn apply_status(&mut self, status: &Value) {
+        let success = status
+            .get("success")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !success {
+            self.status = "error".into();
+            let err = jstr(status, "error");
+            if !err.is_empty() {
+                self.message = err;
+            } else if self.message.is_empty() {
+                self.message = "导出失败".into();
+            }
+            return;
+        }
+        let raw = jstr(status, "status");
+        let active = jbool(
+            status,
+            "active",
+            matches!(raw.as_str(), "running" | "paused"),
+        );
+        let paused = jbool(status, "paused", false) || raw == "paused";
+        let cancelled = jbool(status, "cancelled", false) || raw == "cancelled";
+        let failed = jbool(status, "failed", false) || raw == "error";
+        let next_status = if failed {
+            "error"
+        } else if cancelled {
+            "cancelled"
+        } else if paused && active {
+            "paused"
+        } else if active {
+            "running"
+        } else {
+            "done"
+        };
+        self.status = next_status.into();
+        self.done = ji64(status, "done", self.done);
+        self.total = ji64(status, "total", self.total);
+        let percent = ji64(
+            status,
+            "percent",
+            if self.total > 0 {
+                self.done.saturating_mul(100) / self.total
+            } else {
+                0
+            },
+        );
+        self.percent = percent.clamp(0, 100);
+        self.vid_index = status.get("vidIndex").and_then(|value| {
+            let index = as_i64_value(value);
+            (index > 0).then_some(index)
+        });
+        self.items = ji64(status, "items", self.items);
+        let directory = jstr(status, "directory");
+        if !directory.is_empty() {
+            self.directory = directory;
+        }
+        let error = jstr(status, "error");
+        if !error.is_empty() {
+            self.message = error;
+        }
+        if self.status == "done" {
+            if self.percent < 100 && self.total > 0 {
+                self.percent = 100;
+            }
+            if self.message.is_empty() {
+                self.message = "导出完成".into();
+            }
+        } else if self.status == "cancelled" {
+            if self.message.is_empty() {
+                self.message = "已取消弹幕下载".into();
+            }
+        } else if self.status == "error" && self.message.is_empty() {
+            self.message = "导出失败".into();
+        }
+    }
+
+    pub fn status_label(&self) -> String {
+        export_status_label(&self.status)
+    }
+}
+
+pub(crate) fn export_status_label(status: &str) -> String {
+    match status {
+        "running" => translate("下载中"),
+        "paused" => translate("已暂停"),
+        "done" => translate("已完成"),
+        "cancelled" => translate("已取消"),
+        _ => translate("失败"),
+    }
+}
+
+pub(crate) fn export_status_default_message(status: &str) -> String {
+    match status {
+        "cancelled" => translate("已取消弹幕下载"),
+        "error" => translate("导出失败"),
+        _ => translate("导出完成"),
+    }
+}
 
 pub struct PlayerUiState {
     pub texture: Option<egui::TextureHandle>,
@@ -56,6 +218,13 @@ pub struct PlayerUiState {
     pub last_enhance_mode: String,
     pub last_enhance_strength: f32,
     pub last_ambient_enabled: bool,
+    pub player_text_export: Option<TextExportUiState>,
+    pub group_movie_pending_id: Option<String>,
+    pub group_movie_next_check_ms: i64,
+    pub group_series_id: String,
+    pub group_drag_value: Option<f32>,
+    pub pending_group_seek: Option<(i64, f32)>,
+    pub suppress_chapter_record: bool,
 }
 
 impl Default for PlayerUiState {
@@ -96,6 +265,13 @@ impl Default for PlayerUiState {
             last_enhance_mode: String::new(),
             last_enhance_strength: 0.0,
             last_ambient_enabled: false,
+            player_text_export: None,
+            group_movie_pending_id: None,
+            group_movie_next_check_ms: 0,
+            group_series_id: String::new(),
+            group_drag_value: None,
+            pending_group_seek: None,
+            suppress_chapter_record: false,
         }
     }
 }
@@ -110,6 +286,13 @@ impl PlayerUiState {
         self.notice.clear();
         self.last_episode = player.current_index;
         self.last_series = player.series_id.clone();
+        self.player_text_export = None;
+        self.group_movie_pending_id = None;
+        self.group_movie_next_check_ms = 0;
+        self.group_series_id.clear();
+        self.group_drag_value = None;
+        self.pending_group_seek = None;
+        self.suppress_chapter_record = false;
         self.last_saved_ms = 0;
         self.texture = None;
         self.ambient_texture = None;
@@ -161,6 +344,111 @@ fn parse_skip(text: &str) -> Option<f64> {
     t.parse::<f64>()
         .ok()
         .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 600.0)
+}
+
+fn render_player_text_export_card(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    progress: &TextExportUiState,
+    pause_toggle: &mut bool,
+    cancel: &mut bool,
+    close: &mut bool,
+    open_folder: &mut Option<String>,
+) {
+    let (fg, bg) = match progress.status.as_str() {
+        "running" => (p.accent_text, p.accent_soft),
+        "paused" => (p.warning, p.warning_bg()),
+        "done" => (p.success, p.success_bg),
+        "error" => (p.danger, p.danger_bg),
+        _ => (p.text_secondary, p.inset),
+    };
+    crate::pages::inset_frame(p).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            badge(ui, p, &progress.status_label(), fg, bg);
+            let summary = if progress.is_active() {
+                let mut text = format!(
+                    "{}{}",
+                    translate("弹幕"),
+                    translate(&format!("（{}）", progress.label))
+                );
+                if progress.total > 0 {
+                    text.push_str(&format!(
+                        " · {} / {} {}",
+                        progress.done,
+                        progress.total,
+                        translate("集")
+                    ));
+                }
+                if let Some(vid_index) = progress.vid_index.filter(|value| *value > 0) {
+                    text.push_str(&format!(" · {}", translate(&format!("第 {vid_index} 集"))));
+                }
+                if progress.items > 0 {
+                    text.push_str(&format!(
+                        " · {} {} {}",
+                        translate("已获取"),
+                        progress.items,
+                        translate("条")
+                    ));
+                }
+                text
+            } else if !progress.message.is_empty() {
+                translate(&progress.message)
+            } else {
+                export_status_default_message(&progress.status)
+            };
+            caption(ui, p, summary);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if progress.is_active() {
+                    if chip(ui, p, &translate("取消"), false).clicked() {
+                        *cancel = true;
+                    }
+                    if chip(
+                        ui,
+                        p,
+                        &translate(if progress.status == "paused" {
+                            "继续"
+                        } else {
+                            "暂停"
+                        }),
+                        progress.status == "paused",
+                    )
+                    .clicked()
+                    {
+                        *pause_toggle = true;
+                    }
+                } else if chip(ui, p, &translate("关闭"), false).clicked() {
+                    *close = true;
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 52.0).max(100.0);
+            progress_bar(ui, p, progress.percent as f32 / 100.0, width);
+            ui.label(
+                egui::RichText::new(format!("{}%", progress.percent.clamp(0, 100)))
+                    .size(11.0)
+                    .color(p.text_secondary),
+            );
+        });
+        if !progress.directory.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                if chip(
+                    ui,
+                    p,
+                    &translate(&format!("保存到：{}", progress.directory)),
+                    false,
+                )
+                .on_hover_text(translate("点击打开保存文件夹"))
+                .clicked()
+                {
+                    *open_folder = Some(progress.directory.clone());
+                }
+                if chip(ui, p, &translate("打开文件夹"), false).clicked() {
+                    *open_folder = Some(progress.directory.clone());
+                }
+            });
+        }
+    });
 }
 
 impl HgGuiApp {
@@ -438,16 +726,898 @@ impl HgGuiApp {
         if self.player.series_id.is_empty() || self.player.current_index <= 0 {
             return;
         }
-        let ended =
-            self.player.duration > 0.0 && self.player.position >= self.player.duration - 0.5;
+        let position = self.player.persisted_position();
+        let duration = self.player.displayed_duration();
+        let ended = duration > 0.0 && position >= duration - 0.5;
         let _ = self.backend.record_playback(
             &self.player.series_id,
             self.player.current_index,
-            self.player.position as f64,
-            self.player.duration as f64,
+            position as f64,
+            duration as f64,
             ended,
         );
         self.player_ui.last_saved_ms = now;
+    }
+
+    fn player_export_text_prefs(&self) -> Value {
+        let current = self
+            .settings_value
+            .get("export_text")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        json!({
+            "danmaku": current.get("danmaku").and_then(Value::as_bool).unwrap_or(false),
+            "comments": current.get("comments").and_then(Value::as_bool).unwrap_or(false),
+            "reviews": current.get("reviews").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+
+    pub(crate) fn player_export_danmaku_enabled(&self) -> bool {
+        self.settings_value
+            .get("export_text")
+            .and_then(|value| value.get("danmaku"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn set_player_export_danmaku(&mut self, enabled: bool) {
+        let mut prefs = self.player_export_text_prefs();
+        prefs["danmaku"] = json!(enabled);
+        match self
+            .backend
+            .save_settings(&json!({"export_text": prefs.clone()}))
+        {
+            Ok(_) => {
+                if let Some(obj) = self.settings_value.as_object_mut() {
+                    obj.insert("export_text".into(), prefs);
+                } else {
+                    self.settings_value = json!({"export_text": prefs});
+                }
+                let message = if enabled {
+                    translate("已开启：播放页下载视频时同步下载弹幕")
+                } else {
+                    translate("已关闭：播放页仅下载视频")
+                };
+                self.toast(message);
+            }
+            Err(err) => {
+                let message = translate(&format!("弹幕下载设置保存失败：{err}"));
+                self.toast(message);
+            }
+        }
+    }
+
+    pub(crate) fn poll_player_text_export(&mut self, ctx: &egui::Context) {
+        self.poll_player_text_export_inner(ctx, false);
+    }
+
+    pub(crate) fn poll_player_text_export_inner(&mut self, ctx: &egui::Context, force: bool) {
+        let Some(progress) = self.player_ui.player_text_export.as_ref() else {
+            return;
+        };
+        if !progress.is_active() {
+            return;
+        }
+        let now = now_ms();
+        if !force && progress.last_poll_ms != 0 && now - progress.last_poll_ms < 300 {
+            ctx.request_repaint_after(Duration::from_millis(300));
+            return;
+        }
+        let request_id = progress.request_id.clone();
+        let was_active = progress.is_active();
+        let res = self
+            .backend
+            .download_action("text_export_status", &json!({"requestId": request_id}));
+        let mut final_toast: Option<String> = None;
+        if let Some(progress) = self.player_ui.player_text_export.as_mut() {
+            if progress.request_id != request_id {
+                return;
+            }
+            progress.apply_status(&res);
+            progress.last_poll_ms = now;
+            if was_active && !progress.is_active() {
+                let message = if progress.message.is_empty() {
+                    export_status_default_message(&progress.status)
+                } else {
+                    translate(&progress.message)
+                };
+                final_toast = Some(message);
+            }
+        }
+        if let Some(message) = final_toast {
+            self.toast(message);
+        }
+        if self
+            .player_ui
+            .player_text_export
+            .as_ref()
+            .map(|progress| progress.is_active())
+            .unwrap_or(false)
+        {
+            ctx.request_repaint_after(Duration::from_millis(300));
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
+    pub(crate) fn toggle_player_text_export_pause(&mut self) {
+        let Some(progress) = self.player_ui.player_text_export.as_ref() else {
+            return;
+        };
+        if !progress.is_active() {
+            return;
+        }
+        let paused = progress.status == "paused";
+        let request_id = progress.request_id.clone();
+        let op = if paused {
+            "resume_text_export"
+        } else {
+            "pause_text_export"
+        };
+        let res = self
+            .backend
+            .download_action(op, &json!({"requestId": request_id}));
+        if res.get("success") == Some(&Value::Bool(true)) {
+            if let Some(progress) = self.player_ui.player_text_export.as_mut() {
+                if progress.request_id == request_id {
+                    progress.status = if paused { "running" } else { "paused" }.into();
+                }
+            }
+        } else {
+            let err = jstr(&res, "error");
+            let message = if err.is_empty() {
+                translate("操作失败")
+            } else {
+                translate(&err)
+            };
+            self.toast(message);
+        }
+    }
+
+    pub(crate) fn cancel_player_text_export(&mut self) {
+        let Some(progress) = self.player_ui.player_text_export.as_ref() else {
+            return;
+        };
+        if !progress.is_active() {
+            return;
+        }
+        let request_id = progress.request_id.clone();
+        let res = self
+            .backend
+            .download_action("cancel_text_export", &json!({"requestId": request_id}));
+        if res.get("success") == Some(&Value::Bool(true)) {
+            if let Some(progress) = self.player_ui.player_text_export.as_mut() {
+                if progress.request_id == request_id {
+                    progress.status = "cancelled".into();
+                    progress.message = "已取消弹幕下载".into();
+                    progress.last_poll_ms = 0;
+                }
+            }
+        } else {
+            let err = jstr(&res, "error");
+            let message = if err.is_empty() {
+                translate("取消失败")
+            } else {
+                translate(&err)
+            };
+            self.toast(message);
+        }
+    }
+
+    pub(crate) fn open_player_export_folder(&mut self, dir: impl Into<String>) {
+        let dir = dir.into();
+        if dir.trim().is_empty() {
+            return;
+        }
+        let res = self
+            .backend
+            .download_action("open_export_folder", &json!({"dirPath": dir}));
+        if res.get("success") != Some(&Value::Bool(true)) {
+            let err = jstr(&res, "error");
+            let message = if err.is_empty() {
+                translate("无法打开文件夹")
+            } else {
+                translate(&err)
+            };
+            self.toast(message);
+        }
+    }
+
+    fn start_player_video_download(&mut self, following: bool) {
+        let sid = self.player.series_id.clone();
+        let title = self.player.series_title.clone();
+        let vid_index = self.player.current_index;
+        let quality = self.player.quality.clone();
+        let want_danmaku = is_hongguo_numeric_series(&sid) && self.player_export_danmaku_enabled();
+        let request_id = want_danmaku.then(|| next_request_id("dm"));
+        if let Some(request_id) = request_id.clone() {
+            let label = if following {
+                translate(&format!("第 {vid_index} 集起"))
+            } else {
+                translate(&format!("第 {vid_index} 集"))
+            };
+            let total = if following {
+                self.player
+                    .episodes
+                    .iter()
+                    .filter(|ep| ep.vid_index >= vid_index && !ep.locked)
+                    .count() as i64
+            } else {
+                1
+            };
+            let mut progress = TextExportUiState::new(request_id, label, total);
+            if !following {
+                progress.vid_index = Some(vid_index);
+            }
+            self.player_ui.player_text_export = Some(progress);
+        }
+        let mut args = json!({
+            "seriesId": sid,
+            "seriesTitle": title,
+            "vidIndex": vid_index,
+            "quality": quality,
+        });
+        if let (Some(request_id), true) = (request_id.as_ref(), want_danmaku) {
+            args["requestId"] = json!(request_id);
+            args["export"] = json!({"danmaku": true});
+        }
+        let op = if following {
+            "download_following"
+        } else {
+            "download_single"
+        };
+        let res = self.backend.download_action(op, &args);
+        let success = res.get("success") == Some(&Value::Bool(true));
+        if !success {
+            if let Some(request_id) = request_id.as_ref() {
+                if self
+                    .player_ui
+                    .player_text_export
+                    .as_ref()
+                    .map(|progress| progress.request_id == *request_id)
+                    .unwrap_or(false)
+                {
+                    self.player_ui.player_text_export = None;
+                }
+            }
+            let err = jstr(&res, "error");
+            let message = if err.is_empty() {
+                translate(if following {
+                    "提交后续剧集失败"
+                } else {
+                    "加入下载失败"
+                })
+            } else {
+                translate(&err)
+            };
+            self.toast(message);
+            return;
+        }
+        let export_requested = jbool(&res, "exportRequested", false);
+        let returned_id = jstr(&res, "requestId");
+        if let Some(request_id) = request_id.as_ref() {
+            if export_requested {
+                if let Some(progress) = self.player_ui.player_text_export.as_mut() {
+                    if progress.request_id == *request_id && !returned_id.is_empty() {
+                        progress.request_id = returned_id;
+                    }
+                }
+            } else if self
+                .player_ui
+                .player_text_export
+                .as_ref()
+                .map(|progress| progress.request_id == *request_id)
+                .unwrap_or(false)
+            {
+                self.player_ui.player_text_export = None;
+            }
+        }
+        let count = ji64(&res, "count", 0);
+        let suffix = if want_danmaku && export_requested {
+            "（同步下载弹幕）"
+        } else {
+            ""
+        };
+        let message = if following {
+            if count > 0 {
+                translate(&format!("已将 {count} 集加入下载队列{suffix}"))
+            } else if export_requested {
+                translate("视频已齐备，正在后台补齐弹幕…")
+            } else {
+                translate("本集及后续可下载集数已完成或已在队列中")
+            }
+        } else if count > 0 {
+            translate(&format!("第 {vid_index} 集已加入下载队列{suffix}"))
+        } else {
+            translate(&format!("第 {vid_index} 集已在队列中{suffix}"))
+        };
+        self.toast(message);
+    }
+
+    pub(crate) fn start_player_danmaku_only(
+        &mut self,
+        targets: Option<Vec<i64>>,
+        label: &str,
+    ) -> bool {
+        let sid = self.player.series_id.clone();
+        if !is_hongguo_numeric_series(&sid) {
+            return false;
+        }
+        if self
+            .player_ui
+            .player_text_export
+            .as_ref()
+            .map(|progress| progress.is_active())
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        let targets = targets.unwrap_or_else(|| {
+            self.player
+                .episodes
+                .iter()
+                .filter(|ep| !ep.locked)
+                .map(|ep| ep.vid_index)
+                .collect()
+        });
+        if targets.is_empty() {
+            let message = translate("没有可下载弹幕的分集");
+            self.player.toast = message.clone();
+            self.player.toast_at_ms = now_ms();
+            self.toast(message);
+            return false;
+        }
+        let request_id = next_request_id("dm");
+        let total = targets.len() as i64;
+        self.player_ui.player_text_export = Some(TextExportUiState::new(
+            request_id.clone(),
+            translate(label),
+            total,
+        ));
+        let series_title = self.player.series_title.clone();
+        let res = self.backend.download_action(
+            "export_danmaku_only",
+            &json!({
+                "seriesId": sid,
+                "seriesTitle": series_title,
+                "vidIndexes": targets,
+                "requestId": request_id,
+            }),
+        );
+        if res.get("success") == Some(&Value::Bool(true)) {
+            let count = ji64(&res, "count", total);
+            let returned_id = jstr(&res, "requestId");
+            if let Some(progress) = self.player_ui.player_text_export.as_mut() {
+                if progress.request_id == request_id {
+                    progress.total = count;
+                    if !returned_id.is_empty() {
+                        progress.request_id = returned_id;
+                    }
+                }
+            }
+            let message = translate(&format!("正在后台下载{label}弹幕…"));
+            self.player.toast = message.clone();
+            self.player.toast_at_ms = now_ms();
+            self.toast(message);
+            true
+        } else {
+            self.player_ui.player_text_export = None;
+            let err = jstr(&res, "error");
+            let message = if err.is_empty() {
+                translate("弹幕下载提交失败")
+            } else {
+                translate(&err)
+            };
+            self.player.toast = message.clone();
+            self.player.toast_at_ms = now_ms();
+            self.toast(message);
+            false
+        }
+    }
+
+    fn apply_player_group_size(&mut self, size: usize, sid: &str) {
+        if self.player.group_movie_url.is_some() || self.player.group_movie_id.is_some() {
+            let restore = self.player.group_movie_active();
+            self.release_player_group_movie(restore, !self.player.paused);
+        }
+        self.player.group_size = size;
+        self.player.group_draft = if size >= 2 {
+            size.to_string()
+        } else {
+            "10".into()
+        };
+        let key = format!("hongguo:episode-group:{sid}");
+        self.backend.kv_set(&key, Some(&size.to_string()));
+        self.player.watched_in_group.clear();
+        self.player.group_end_pending = None;
+        self.player.group_movie_notice.clear();
+        self.player_ui.group_movie_next_check_ms = 0;
+        self.player_ui.group_drag_value = None;
+        self.player_ui.pending_group_seek = None;
+        self.player.drag_position = None;
+        self.player_ui.suppress_chapter_record = false;
+        self.player_ui.group_series_id = sid.to_string();
+    }
+
+    fn load_player_group_size(&mut self) {
+        if self.player.series_id.is_empty()
+            || self.player_ui.group_series_id == self.player.series_id
+        {
+            return;
+        }
+        let sid = self.player.series_id.clone();
+        self.player_ui.group_series_id = sid.clone();
+        let key = format!("hongguo:episode-group:{sid}");
+        let stored = self.backend.kv_get(&key);
+        let size = match stored.as_deref() {
+            Some(raw) => raw
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|value| *value >= 2)
+                .unwrap_or(0),
+            None => {
+                if self.player.group_size >= 2 {
+                    self.player.group_size
+                } else {
+                    0
+                }
+            }
+        };
+        self.player.group_size = size;
+        if stored.is_some() {
+            self.player.group_draft = if size >= 2 {
+                size.to_string()
+            } else {
+                "10".into()
+            };
+        } else if self.player.group_draft.trim().is_empty() {
+            self.player.group_draft = "10".into();
+        }
+        self.player_ui.group_drag_value = None;
+        self.player_ui.pending_group_seek = None;
+        self.player_ui.group_movie_pending_id = None;
+        self.player.watched_in_group.clear();
+        self.player.group_end_pending = None;
+        self.player.drag_position = None;
+    }
+
+    fn release_player_group_movie(&mut self, restore_episode: bool, autoplay: bool) -> f64 {
+        let was_movie = self.player.group_movie_active();
+        let (id, local) = self.player.release_group_movie_state();
+        self.player_ui.group_movie_pending_id = None;
+        let mut freed = 0.0;
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            let res = self
+                .backend
+                .desktop_action("release_group_movie", &json!({"id": id}));
+            freed = res.get("freed").and_then(Value::as_f64).unwrap_or(0.0);
+        }
+        if restore_episode && was_movie {
+            self.player.position = local;
+            self.player.duration = self.player.episode().map(|ep| ep.duration).unwrap_or(0.0);
+            self.player.status = PlaybackStatus::Idle;
+            self.player.error.clear();
+            self.player.notice.clear();
+            self.player.intro_seek_applied = true;
+            self.player_ui.stop_video_stream();
+            self.player_ui.stop_audio();
+            self.player_ui.last_episode = self.player.current_index;
+            self.ensure_current_media_resolved(autoplay && !self.player.paused);
+            self.player_sync_audio();
+        } else if was_movie {
+            self.player.duration = self.player.episode().map(|ep| ep.duration).unwrap_or(0.0);
+        }
+        freed
+    }
+
+    fn player_change_episode_explicit(&mut self, target: i64) -> bool {
+        if self.player.group_movie_active() {
+            if let Some(clip) = self
+                .player
+                .group_movie_clips
+                .iter()
+                .find(|clip| clip.index == target)
+                .cloned()
+            {
+                if self.player.current_index == target {
+                    self.player.seek_displayed(0.0);
+                } else {
+                    self.player.current_index = target;
+                    self.player.target_vid_index = target;
+                    self.player.position = clip.start;
+                    self.player.duration = self.player.group_movie_total_duration();
+                    self.player.intro_seek_applied = true;
+                    self.player.outro_triggered = false;
+                    self.player.last_frame_at = -1.0;
+                    self.player.danmaku_loaded = false;
+                    self.player.comments_loaded = false;
+                    self.player.danmaku_items.clear();
+                    self.player.comment_items.clear();
+                    self.player_ui.last_episode = target;
+                    self.player_ui.stop_video_stream();
+                    self.player_ui.stop_audio();
+                }
+                self.player_ui.pending_group_seek = None;
+                return true;
+            }
+            self.release_player_group_movie(false, false);
+        }
+        let ok = self.player.change_episode(target);
+        if ok {
+            self.player_ui.last_episode = 0;
+            self.player_ui.stop_video_stream();
+            self.player_ui.stop_audio();
+        }
+        ok
+    }
+
+    fn apply_player_group_seek(&mut self, raw_value: f32) {
+        let Some((target, part)) = self.player.resolve_group_seek_value(raw_value) else {
+            return;
+        };
+        self.player_ui.group_drag_value = None;
+        self.player_ui.suppress_chapter_record = true;
+        if let Some(clip) = self
+            .player
+            .group_movie_clips
+            .iter()
+            .find(|clip| clip.index == target.vid_index)
+            .cloned()
+        {
+            let local =
+                (clip.duration * part.clamp(0.0, 1.0)).clamp(0.0, (clip.duration - 0.01).max(0.0));
+            if self.player.current_index != target.vid_index {
+                let old_vid = self
+                    .player
+                    .episode()
+                    .map(|ep| ep.vid.clone())
+                    .unwrap_or_default();
+                if self.player.auto_delete && !old_vid.is_empty() {
+                    self.player
+                        .record_watched_in_group(self.player.current_index, &old_vid);
+                }
+                self.player.current_index = target.vid_index;
+                self.player.target_vid_index = target.vid_index;
+                self.player.danmaku_loaded = false;
+                self.player.comments_loaded = false;
+                self.player.danmaku_items.clear();
+                self.player.comment_items.clear();
+                self.player_ui.last_episode = target.vid_index;
+            }
+            self.player.seek(clip.start + local);
+            self.player_ui.stop_video_stream();
+            self.player_ui.stop_audio();
+            self.player_sync_audio();
+            return;
+        }
+        if target.vid_index == self.player.current_index {
+            let duration = self.player.duration;
+            self.player.seek(duration * part.clamp(0.0, 1.0));
+            self.player_ui.stop_video_stream();
+            self.player_ui.stop_audio();
+            self.player_sync_audio();
+            return;
+        }
+        if self.player.group_movie_active() {
+            self.release_player_group_movie(false, false);
+        }
+        if self.player_change_episode_explicit(target.vid_index) {
+            self.player_ui.pending_group_seek = Some((target.vid_index, part.clamp(0.0, 1.0)));
+        }
+    }
+
+    fn player_apply_pending_group_seek(&mut self) {
+        let Some((index, part)) = self.player_ui.pending_group_seek else {
+            return;
+        };
+        if self.player.current_index != index {
+            self.player_ui.pending_group_seek = None;
+            return;
+        }
+        if self.player.status.is_ready() || self.player.duration > 0.0 {
+            let duration = self.player.displayed_duration();
+            if duration > 0.0 {
+                let local =
+                    (duration * part.clamp(0.0, 1.0)).clamp(0.0, (duration - 0.01).max(0.0));
+                self.player.seek_displayed(local);
+                self.player.intro_seek_applied = true;
+                self.player_ui.pending_group_seek = None;
+                self.player_ui.stop_video_stream();
+                self.player_ui.stop_audio();
+                self.player_sync_audio();
+            }
+        }
+    }
+
+    fn handle_player_group_end(&mut self, group_number: usize, sid: &str) {
+        self.player_ui.group_movie_pending_id = None;
+        if !self.player.auto_delete {
+            return;
+        }
+        let still_in_movie = self.player.group_movie_active();
+        let freed_movie = self.release_player_group_movie(still_in_movie, false);
+        let watched: Vec<(i64, String)> = self
+            .player
+            .watched_in_group
+            .iter()
+            .map(|(index, vid)| (*index, vid.clone()))
+            .collect();
+        let mut completed: Vec<i64> = Vec::new();
+        for episode in &self.player.episodes {
+            if watched
+                .iter()
+                .any(|(index, vid)| *index == episode.vid_index && *vid == episode.vid)
+            {
+                completed.push(episode.vid_index);
+            }
+        }
+        let mut task_ids: Vec<String> = Vec::new();
+        if !completed.is_empty() {
+            for task in self.backend.download_tasks() {
+                if jstr(&task, "status") != "completed" {
+                    continue;
+                }
+                let info = task.get("hongguoInfo").cloned().unwrap_or(Value::Null);
+                let task_sid = jstr_at(&info, "series_id").unwrap_or_default();
+                let task_sid = if task_sid.is_empty() {
+                    jstr(&task, "series_id")
+                } else {
+                    task_sid
+                };
+                let task_vid = jstr_at(&info, "vid").unwrap_or_default();
+                let task_vid = if task_vid.is_empty() {
+                    jstr(&task, "vid")
+                } else {
+                    task_vid
+                };
+                let task_index = info
+                    .get("vid_index")
+                    .map(as_i64_value)
+                    .unwrap_or_else(|| ji64(&task, "vid_index", 0));
+                if task_sid == sid && completed.contains(&task_index) {
+                    let vid_ok = task_vid.is_empty()
+                        || watched.iter().any(|(index, vid)| {
+                            *index == task_index && (*vid == task_vid || vid.is_empty())
+                        });
+                    if vid_ok {
+                        let id = jstr(&task, "id");
+                        if !id.is_empty() {
+                            task_ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        let mut freed_tasks = 0.0;
+        let mut removed_count = 0i64;
+        let mut failure = String::new();
+        if !task_ids.is_empty() {
+            let res = self
+                .backend
+                .download_action("delete", &json!({"ids": task_ids, "deleteFiles": true}));
+            if res.get("success") == Some(&Value::Bool(true)) {
+                removed_count = ji64(&res, "count", 0);
+                freed_tasks = res.get("freed").and_then(Value::as_f64).unwrap_or(0.0);
+            } else {
+                failure = jstr(&res, "error");
+                if failure.is_empty() {
+                    failure = translate("清理失败，请在剧库中重试");
+                }
+            }
+        }
+        let total_freed = freed_movie.max(0.0) + freed_tasks.max(0.0);
+        let size_text = if removed_count > 0 || total_freed > 0.0 {
+            translate(&format!("已释放 {}", format_bytes(total_freed)))
+        } else {
+            translate("没有可释放的原集缓存")
+        };
+        let label = translate(&format!("第 {} 大集 · {}", group_number, size_text));
+        let mut notes: Vec<String> = Vec::new();
+        if freed_movie > 0.0 {
+            notes.push(translate(&format!(
+                "另释放拼接临时文件 {}",
+                format_bytes(freed_movie)
+            )));
+        }
+        if !failure.is_empty() {
+            notes.push(translate(&failure));
+        }
+        self.player.cleanup_report = Some(CleanupReport {
+            sid: sid.to_string(),
+            label,
+            note: notes.join(" · "),
+            failed: !failure.is_empty(),
+        });
+        self.player.watched_in_group.clear();
+        self.player.group_end_pending = None;
+    }
+
+    fn player_handle_movie_error(&mut self) {
+        if self.player.group_movie_url.is_none() {
+            return;
+        }
+        if !matches!(self.player.status, PlaybackStatus::Error(_)) {
+            return;
+        }
+        self.release_player_group_movie(true, !self.player.paused);
+        self.player_ui.group_movie_next_check_ms = now_ms() + 15_000;
+        let message = translate("连续音画读取失败，已切回原集");
+        self.player.toast = message.clone();
+        self.player.toast_at_ms = now_ms();
+        self.toast(message);
+    }
+
+    fn player_maybe_prepare_group_movie(&mut self, ctx: &egui::Context) {
+        if self.player.group_size < 2
+            || !self.player.cache_next
+            || self.player.group_movie_url.is_some()
+            || self.player.group_movie_id.is_some()
+            || self.player_ui.group_movie_pending_id.is_some()
+            || !self.player.status.is_ready()
+        {
+            return;
+        }
+        if !is_hongguo_numeric_series(&self.player.series_id) {
+            return;
+        }
+        let Some(grouping) = self.player.grouping() else {
+            return;
+        };
+        let Some(group) = grouping.groups.get(grouping.active_index).cloned() else {
+            return;
+        };
+        if group.playable.len() < 2 {
+            return;
+        }
+        let now = now_ms();
+        if now < self.player_ui.group_movie_next_check_ms {
+            return;
+        }
+        let parts_eps: Vec<(i64, String)> = group
+            .playable
+            .iter()
+            .take(24)
+            .map(|episode| (episode.vid_index, episode.vid.clone()))
+            .collect();
+        if parts_eps.len() < 2 {
+            return;
+        }
+        let valid_parts = parts_eps.iter().all(|(index, vid)| {
+            !vid.is_empty()
+                && vid.len() <= 30
+                && vid
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+                && self
+                    .player
+                    .episodes
+                    .iter()
+                    .any(|episode| episode.vid_index == *index)
+        });
+        if !valid_parts {
+            return;
+        }
+        let tasks = self.backend.download_tasks();
+        let sid_now = self.player.series_id.clone();
+        let tasks_ready = parts_eps.iter().all(|(index, vid)| {
+            tasks.iter().any(|task| {
+                if jstr(task, "status") != "completed" {
+                    return false;
+                }
+                let info = task.get("hongguoInfo").cloned().unwrap_or(Value::Null);
+                let task_sid = jstr_at(&info, "series_id").unwrap_or_default();
+                let task_sid = if task_sid.is_empty() {
+                    jstr(task, "series_id")
+                } else {
+                    task_sid
+                };
+                let task_vid = jstr_at(&info, "vid").unwrap_or_default();
+                let task_vid = if task_vid.is_empty() {
+                    jstr(task, "vid")
+                } else {
+                    task_vid
+                };
+                let task_index = info
+                    .get("vid_index")
+                    .map(as_i64_value)
+                    .unwrap_or_else(|| ji64(task, "vid_index", 0));
+                task_sid == sid_now
+                    && task_index == *index
+                    && (task_vid.is_empty() || task_vid == *vid)
+            })
+        });
+        let episodes_ready = parts_eps.iter().all(|(index, _)| {
+            self.player
+                .episodes
+                .iter()
+                .find(|episode| episode.vid_index == *index)
+                .map(|episode| episode.downloaded || episode.local_path.is_some())
+                .unwrap_or(false)
+        });
+        if !tasks_ready && !episodes_ready {
+            return;
+        }
+        let request_id = format!(
+            "group-{}-{}-{}",
+            self.player.series_id,
+            group.number,
+            next_request_id("g")
+        );
+        let request_id: String = request_id
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+            .take(80)
+            .collect();
+        self.player_ui.group_movie_pending_id = Some(request_id.clone());
+        self.player.group_movie_notice = translate("正在拼接音画");
+        let parts: Vec<Value> = parts_eps
+            .iter()
+            .map(|(index, vid)| json!({"index": index, "vid": vid}))
+            .collect();
+        let series_id = self.player.series_id.clone();
+        let res = self.backend.desktop_action(
+            "prepare_group_movie",
+            &json!({
+                "requestId": request_id,
+                "seriesId": series_id,
+                "parts": parts,
+            }),
+        );
+        if self.player_ui.group_movie_pending_id.as_deref() != Some(request_id.as_str()) {
+            return;
+        }
+        self.player_ui.group_movie_pending_id = None;
+        let success = res.get("success") == Some(&Value::Bool(true));
+        let waiting = jbool(&res, "waiting", false);
+        if success && !jstr(&res, "url").is_empty() {
+            let clips: Vec<GroupMovieClipInfo> = jarr(&res, "clips")
+                .into_iter()
+                .map(|clip| GroupMovieClipInfo {
+                    index: ji64(&clip, "index", 0),
+                    vid: jstr(&clip, "vid"),
+                    start: clip.get("start").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                    duration: clip.get("duration").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                })
+                .collect();
+            if clips.len() == parts_eps.len() && clips.iter().all(|clip| clip.index > 0) {
+                let url = jstr(&res, "url");
+                self.player.apply_group_movie(&request_id, &url, clips);
+                self.player_ui.stop_video_stream();
+                self.player_ui.stop_audio();
+                self.player_ui.prepare_key.clear();
+                self.player_ui.prepared_local_path = None;
+                self.player_ui.last_episode = self.player.current_index;
+                if self
+                    .player
+                    .apply_probe_result(&mut *self.engine, &url)
+                    .is_ok()
+                {
+                    self.player.notice.clear();
+                    self.player_sync_audio();
+                }
+                self.player.group_movie_notice = translate("连续音画已就绪");
+                ctx.request_repaint();
+            } else {
+                let _ = self
+                    .backend
+                    .desktop_action("release_group_movie", &json!({"id": request_id}));
+                self.player.group_movie_notice = translate("已回退到分集播放");
+                self.player_ui.group_movie_next_check_ms = now + 15_000;
+            }
+        } else if waiting {
+            self.player.group_movie_notice.clear();
+            self.player_ui.group_movie_next_check_ms = now + 1_500;
+        } else if jbool(&res, "cancelled", false) {
+            self.player.group_movie_notice.clear();
+            self.player_ui.group_movie_next_check_ms = now + 15_000;
+        } else {
+            let _ = self
+                .backend
+                .desktop_action("release_group_movie", &json!({"id": request_id}));
+            self.player.group_movie_notice = translate("已回退到分集播放");
+            self.player_ui.group_movie_next_check_ms = now + 15_000;
+        }
     }
 
     /// Draw the independent OS-level picture-in-picture window using egui's
@@ -557,12 +1727,12 @@ impl HgGuiApp {
             ui.ctx().request_repaint();
         }
         ui.add_space(4.0);
-        let duration = self.player.duration.max(0.0);
+        let duration = self.player.displayed_duration().max(0.0);
         let max = duration.max(0.01);
         let mut seek_val = self
             .player
             .drag_position
-            .unwrap_or(self.player.position)
+            .unwrap_or(self.player.displayed_position())
             .clamp(0.0, max);
         let resp = ui.add_sized(
             [ui.available_width().max(40.0), 16.0],
@@ -574,7 +1744,7 @@ impl HgGuiApp {
             self.player.drag_position = Some(seek_val);
         }
         if resp.drag_stopped() || resp.changed() && self.player.drag_position.is_none() {
-            self.player.seek(seek_val);
+            self.player.seek_displayed(seek_val);
             self.player_ui.stop_audio();
             self.player_ui.stop_video_stream();
         }
@@ -585,12 +1755,11 @@ impl HgGuiApp {
             if chip(ui, p, "⏮", false)
                 .on_hover_text(translate("上一集"))
                 .clicked()
+                && self.player.prev_episode()
             {
-                if self.player.prev_episode() {
-                    self.player_ui.last_episode = 0;
-                    self.player_ui.stop_audio();
-                    self.player_ui.stop_video_stream();
-                }
+                self.player_ui.last_episode = 0;
+                self.player_ui.stop_audio();
+                self.player_ui.stop_video_stream();
             }
             let play_label = if self.player.paused { "▶" } else { "❚❚" };
             if primary_button(ui, p, play_label).clicked() {
@@ -602,19 +1771,18 @@ impl HgGuiApp {
             if chip(ui, p, "⏭", false)
                 .on_hover_text(translate("下一集"))
                 .clicked()
+                && self.player.next_episode()
             {
-                if self.player.next_episode() {
-                    self.player_ui.last_episode = 0;
-                    self.player_ui.stop_audio();
-                    self.player_ui.stop_video_stream();
-                }
+                self.player_ui.last_episode = 0;
+                self.player_ui.stop_audio();
+                self.player_ui.stop_video_stream();
             }
             caption(
                 ui,
                 p,
                 format!(
                     "{} / {}",
-                    format_time(self.player.position),
+                    format_time(self.player.displayed_position()),
                     format_time(duration)
                 ),
             );
@@ -938,6 +2106,15 @@ impl HgGuiApp {
             self.player_empty_library(ui, ctx, p, cmds);
             return;
         }
+        if let Some(id) = self.player.pending_release_movie_id.take() {
+            if !id.is_empty() {
+                let _ = self
+                    .backend
+                    .desktop_action("release_group_movie", &json!({"id": id}));
+            }
+        }
+        self.load_player_group_size();
+        self.poll_player_text_export(ctx);
         // Tick playback/frame pipeline.
         let dt = self
             .player_ui
@@ -947,6 +2124,7 @@ impl HgGuiApp {
             .clamp(0.0, 0.1);
         self.player_ui.last_tick = Instant::now();
         let was_playing = self.player.status.is_ready() && !self.player.paused;
+        let was_group_movie = self.player.group_movie_active();
         let prev_pos = self.player.position;
         let prev_index = self.player.current_index;
         let expected_pos = if was_playing {
@@ -960,23 +2138,70 @@ impl HgGuiApp {
         if advanced {
             ctx.request_repaint();
         }
+        // Follow natural chapter boundaries inside a continuous group movie.
+        let mut chapter_change: Option<(i64, i64)> = None;
+        if was_group_movie
+            && prev_index == self.player.current_index
+            && self.player.group_movie_active()
+        {
+            let natural = was_playing && !jumped && !self.player_ui.suppress_chapter_record;
+            self.player_ui.suppress_chapter_record = false;
+            chapter_change = self.player.sync_group_movie_chapter(natural);
+            if let Some((old_index, _new_index)) = chapter_change {
+                if let Some(clip) = self
+                    .player
+                    .group_movie_clips
+                    .iter()
+                    .find(|clip| clip.index == old_index)
+                    .cloned()
+                {
+                    let _ = self.backend.record_playback(
+                        &self.player.series_id,
+                        old_index,
+                        clip.duration as f64,
+                        clip.duration as f64,
+                        true,
+                    );
+                }
+                self.player.danmaku_items.clear();
+                self.player.comment_items.clear();
+                self.player.danmaku_loaded = false;
+                self.player.comments_loaded = false;
+                self.player.intro_seek_applied = true;
+            }
+        } else {
+            self.player_ui.suppress_chapter_record = false;
+        }
         // Detect episode / series change for danmaku/comments reload and audio reset.
         if self.player_ui.last_episode != self.player.current_index
             || self.player_ui.last_series != self.player.series_id
         {
+            let chapter_continuation = chapter_change.is_some();
             self.player_ui.last_episode = self.player.current_index;
             self.player_ui.last_series = self.player.series_id.clone();
             self.player.danmaku_loaded = false;
             self.player.comments_loaded = false;
-            self.player_ui.texture = None;
-            self.player_ui.ambient_texture = None;
-            self.player_ui.texture_aspect = None;
-            self.player_ui.texture_frame_ms = 0;
-            self.player_ui.stop_video_stream();
-            self.player_ui.stop_audio();
-            self.ensure_current_media_resolved(false);
-            self.player_save_progress(true);
+            if !chapter_continuation {
+                self.player_ui.texture = None;
+                self.player_ui.ambient_texture = None;
+                self.player_ui.texture_aspect = None;
+                self.player_ui.texture_frame_ms = 0;
+                self.player_ui.stop_video_stream();
+                self.player_ui.stop_audio();
+                self.ensure_current_media_resolved(false);
+                self.player_save_progress(true);
+            }
         }
+        if let Some(group_number) = self.player.group_end_pending.take() {
+            let current_sid = self.player.series_id.clone();
+            self.handle_player_group_end(group_number, &current_sid);
+        }
+        if self.player.group_movie_url.is_some() && !self.player.group_movie_active() {
+            self.release_player_group_movie(false, false);
+        }
+        self.player_handle_movie_error();
+        self.player_apply_pending_group_seek();
+        self.player_maybe_prepare_group_movie(ctx);
         self.player_sync_prepare(ctx);
         self.player_sync_video_stream(ctx, jumped);
         if self.player_ui.stream_fallback && self.player.needs_frame() {
@@ -1014,7 +2239,7 @@ impl HgGuiApp {
         let mut action_prev = false;
         let mut action_next = false;
         let mut action_rate_step: Option<bool> = None;
-        let mut action_quality: Option<String> = None;
+        let action_quality: Option<String> = None;
         let mut action_panel: Option<String> = None;
         let mut action_picture_cycle = false;
         let mut action_picture_set: Option<String> = None;
@@ -1036,6 +2261,19 @@ impl HgGuiApp {
         let mut action_clear_player = false;
         let mut action_load_local: Option<String> = None;
         let mut action_record_pause = false;
+        let mut action_group_size: Option<usize> = None;
+        let mut action_group_jump: Option<i64> = None;
+        let mut action_group_seek: Option<f32> = None;
+        let mut action_group_switch_clear_watched = false;
+        let mut action_download_single = false;
+        let mut action_download_following = false;
+        let mut action_toggle_download_danmaku = false;
+        let mut action_danmaku_current = false;
+        let mut action_danmaku_all = false;
+        let mut action_export_pause_toggle = false;
+        let mut action_export_cancel = false;
+        let mut action_export_close = false;
+        let mut action_export_open_folder: Option<String> = None;
 
         // Header
         ui.horizontal_wrapped(|ui| {
@@ -1075,6 +2313,125 @@ impl HgGuiApp {
             });
         });
         ui.add_space(4.0);
+
+        let grouping_view = self.player.grouping();
+        let active_group_view = grouping_view
+            .as_ref()
+            .and_then(|grouping| grouping.groups.get(grouping.active_index).cloned());
+        let group_size_now = self.player.group_size;
+        let group_draft_valid = parse_group_size(&self.player.group_draft);
+        let group_notice_view = self.player.group_movie_notice.clone();
+        let group_movie_active_now = self.player.group_movie_active();
+        let group_movie_first = self.player.group_movie_clips.first().map(|clip| clip.index);
+        let group_movie_last = self.player.group_movie_clips.last().map(|clip| clip.index);
+        card_frame(p).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let toggle_label = format!(
+                    "{} {}",
+                    translate("多集合一"),
+                    translate(if group_size_now > 0 { "开" } else { "关" })
+                );
+                let can_toggle = group_size_now > 0 || group_draft_valid.is_some();
+                let toggle_resp = ui
+                    .add_enabled_ui(can_toggle, |ui| {
+                        chip(ui, p, &toggle_label, group_size_now > 0)
+                    })
+                    .inner;
+                if toggle_resp
+                    .on_hover_text(translate(
+                        "每部剧单独设置。组内连续播放，进度条按可播放的原集等分",
+                    ))
+                    .clicked()
+                {
+                    let next = if group_size_now > 0 {
+                        0
+                    } else {
+                        group_draft_valid.unwrap_or(10)
+                    };
+                    action_group_size = Some(next);
+                }
+                ui.label(
+                    egui::RichText::new(translate("每"))
+                        .size(12.0)
+                        .color(p.text_secondary),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.player.group_draft).desired_width(56.0),
+                );
+                ui.label(
+                    egui::RichText::new(translate("集"))
+                        .size(12.0)
+                        .color(p.text_secondary),
+                );
+                if let Some(draft_size) = group_draft_valid {
+                    if group_size_now > 0
+                        && draft_size != group_size_now
+                        && chip(ui, p, &translate("应用"), false).clicked()
+                    {
+                        action_group_size = Some(draft_size);
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new(translate("请填 2 以上的整数"))
+                            .size(12.0)
+                            .color(p.danger),
+                    );
+                }
+                if let (Some(group), Some(grouping)) =
+                    (active_group_view.as_ref(), grouping_view.as_ref())
+                {
+                    let selected_text =
+                        translate(&format!("第 {} 大集 · {} 集", group.number, group.range));
+                    egui::ComboBox::from_id_salt("player-group-switch")
+                        .selected_text(selected_text)
+                        .show_ui(ui, |ui| {
+                            for item in &grouping.groups {
+                                let label = translate(&format!(
+                                    "第 {} 大集 · {} 集",
+                                    item.number, item.range
+                                ));
+                                let enabled = !item.playable.is_empty();
+                                let selected = item.number == group.number;
+                                let resp = ui.add_enabled(
+                                    enabled,
+                                    egui::SelectableLabel::new(selected, label),
+                                );
+                                if resp.clicked() {
+                                    if let Some(first) = item.playable.first() {
+                                        action_group_jump = Some(first.vid_index);
+                                    }
+                                }
+                            }
+                        });
+                }
+                if group_movie_active_now {
+                    if let (Some(first), Some(last)) = (group_movie_first, group_movie_last) {
+                        caption(
+                            ui,
+                            p,
+                            translate(&format!("连续音画 · {}–{} 集", first, last)),
+                        );
+                    }
+                } else if !group_notice_view.is_empty() {
+                    caption(ui, p, translate(&group_notice_view));
+                }
+            });
+        });
+        if let Some(report) = self.player.cleanup_report.clone() {
+            if report.sid == sid {
+                card_frame(p).show(ui, |ui| {
+                    let mut text = format!("{} · {}", translate("上次清理"), report.label);
+                    if !report.note.is_empty() {
+                        text.push_str(&format!(" · {}", report.note));
+                    }
+                    ui.label(
+                        egui::RichText::new(text)
+                            .size(12.0)
+                            .color(if report.failed { p.danger } else { p.success }),
+                    );
+                });
+            }
+        }
 
         // Canvas + ambient state banners
         self.draw_player_canvas(ui, p, ctx, cmds);
@@ -1117,45 +2474,105 @@ impl HgGuiApp {
 
         // Progress bar and transport
         card_frame(p).show(ui, |ui| {
-            let duration = self.player.duration.max(0.0);
-            let mut seek_val = self
-                .player
-                .drag_position
-                .unwrap_or(self.player.position)
-                .clamp(0.0, duration.max(0.01));
-            let max = duration.max(0.01);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format_time(self.player.position))
+            let displayed_pos = self.player.displayed_position();
+            let displayed_duration = self.player.displayed_duration().max(0.0);
+            let grouped_seek = active_group_view
+                .as_ref()
+                .map(|group| !group.playable.is_empty())
+                .unwrap_or(false);
+            if grouped_seek {
+                let group = active_group_view.as_ref().unwrap();
+                let max_raw = group.playable.len() as f32;
+                let mut group_seek_val = self
+                    .player_ui
+                    .group_drag_value
+                    .unwrap_or_else(|| self.player.group_seek_value().unwrap_or(0.0));
+                let group_label = self.player.group_seek_label(group_seek_val);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format_time(displayed_pos))
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    );
+                    let slider_w = (ui.available_width() - 140.0).max(120.0);
+                    let resp = ui
+                        .add_sized(
+                            [slider_w, 18.0],
+                            egui::Slider::new(&mut group_seek_val, 0.0..=max_raw)
+                                .show_value(false)
+                                .trailing_fill(true),
+                        )
+                        .on_hover_text(translate(&group_label));
+                    if resp.dragged() {
+                        self.player_ui.group_drag_value = Some(group_seek_val);
+                    }
+                    if resp.drag_stopped()
+                        || (resp.changed() && self.player_ui.group_drag_value.is_none())
+                    {
+                        action_group_seek = Some(group_seek_val);
+                    }
+                    if resp.drag_stopped() {
+                        self.player_ui.group_drag_value = None;
+                    }
+                    let end_label = if displayed_duration > 0.0 {
+                        displayed_duration
+                    } else {
+                        displayed_pos
+                    };
+                    ui.label(
+                        egui::RichText::new(format_time(end_label))
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    );
+                });
+                let current_label = self.player.group_seek_label(
+                    self.player_ui
+                        .group_drag_value
+                        .unwrap_or_else(|| self.player.group_seek_value().unwrap_or(0.0)),
+                );
+                caption(ui, p, translate(&current_label));
+            } else {
+                let duration = displayed_duration.max(0.0);
+                let mut seek_val = self
+                    .player
+                    .drag_position
+                    .unwrap_or(displayed_pos)
+                    .clamp(0.0, duration.max(0.01));
+                let max = duration.max(0.01);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format_time(displayed_pos))
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    );
+                    let slider_w = (ui.available_width() - 140.0).max(120.0);
+                    let resp = ui.add_sized(
+                        [slider_w, 18.0],
+                        egui::Slider::new(&mut seek_val, 0.0..=max)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    );
+                    if resp.dragged() {
+                        self.player.drag_position = Some(seek_val);
+                    }
+                    if resp.drag_stopped() || resp.changed() && self.player.drag_position.is_none()
+                    {
+                        action_seek = Some(seek_val);
+                    }
+                    if resp.drag_stopped() {
+                        self.player.drag_position = None;
+                    }
+                    ui.label(
+                        egui::RichText::new(format_time(if duration > 0.0 {
+                            duration
+                        } else {
+                            displayed_pos
+                        }))
                         .size(11.5)
                         .color(p.text_secondary),
-                );
-                let slider_w = (ui.available_width() - 140.0).max(120.0);
-                let resp = ui.add_sized(
-                    [slider_w, 18.0],
-                    egui::Slider::new(&mut seek_val, 0.0..=max)
-                        .show_value(false)
-                        .trailing_fill(true),
-                );
-                if resp.dragged() {
-                    self.player.drag_position = Some(seek_val);
-                }
-                if resp.drag_stopped() || resp.changed() && self.player.drag_position.is_none() {
-                    action_seek = Some(seek_val);
-                }
-                if resp.drag_stopped() {
-                    self.player.drag_position = None;
-                }
-                ui.label(
-                    egui::RichText::new(format_time(if duration > 0.0 {
-                        duration
-                    } else {
-                        self.player.position
-                    }))
-                    .size(11.5)
-                    .color(p.text_secondary),
-                );
-            });
+                    );
+                });
+            }
             ui.horizontal_wrapped(|ui| {
                 if primary_button(
                     ui,
@@ -1170,18 +2587,28 @@ impl HgGuiApp {
                 {
                     action_toggle = true;
                 }
-                if chip(ui, p, "⏮ 上一集", false).clicked() {
+                let prev_label = if grouping_view.is_some() {
+                    translate("⏮ 上一大集")
+                } else {
+                    translate("⏮ 上一集")
+                };
+                if chip(ui, p, &prev_label, false).clicked() {
                     action_prev = true;
                 }
-                if chip(ui, p, "下一集 ⏭", false).clicked() {
+                let next_label = if grouping_view.is_some() {
+                    translate("下一大集 ⏭")
+                } else {
+                    translate("下一集 ⏭")
+                };
+                if chip(ui, p, &next_label, false).clicked() {
                     action_next = true;
                 }
                 if chip(ui, p, "⟲ 快退5s", false).clicked() {
-                    action_seek = Some((self.player.position - 5.0).max(0.0));
+                    action_seek = Some((displayed_pos - 5.0).max(0.0));
                 }
                 if chip(ui, p, "快进5s ⟳", false).clicked() {
                     action_seek = Some(
-                        (self.player.position + 5.0).min(duration.max(self.player.position + 5.0)),
+                        (displayed_pos + 5.0).min(displayed_duration.max(displayed_pos + 5.0)),
                     );
                 }
                 ui.separator();
@@ -1409,6 +2836,81 @@ impl HgGuiApp {
             );
         });
 
+        // Download & danmaku export controls (Hongguo numeric series support standalone export).
+        let sid_is_hongguo = is_hongguo_numeric_series(&sid);
+        let export_danmaku_enabled = self.player_export_danmaku_enabled();
+        let danmaku_export_active = self
+            .player_ui
+            .player_text_export
+            .as_ref()
+            .map(|progress| progress.is_active())
+            .unwrap_or(false);
+        let export_progress_view = self.player_ui.player_text_export.clone();
+        let can_download_episode = self
+            .player
+            .episode()
+            .map(|episode| !episode.locked)
+            .unwrap_or(false);
+        let has_playable_episodes = self.player.episodes.iter().any(|episode| !episode.locked);
+        ui.add_space(4.0);
+        card_frame(p).show(ui, |ui| {
+            section_title(ui, p, &translate("下载"));
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(can_download_episode, |ui| {
+                    if primary_button(ui, p, &translate("下载本集")).clicked() {
+                        action_download_single = true;
+                    }
+                    if chip(ui, p, &translate("从本集下载至末集"), false).clicked() {
+                        action_download_following = true;
+                    }
+                });
+                if sid_is_hongguo {
+                    let toggle_hint = if export_danmaku_enabled {
+                        translate(
+                            "已开启：在播放页下载本集或批量下载时同步保存 .danmaku.json 弹幕文件",
+                        )
+                    } else {
+                        translate("已关闭：播放页仅下载视频；点击可开启同步下载弹幕")
+                    };
+                    if chip(ui, p, &translate("同步下弹幕"), export_danmaku_enabled)
+                        .on_hover_text(toggle_hint)
+                        .clicked()
+                    {
+                        action_toggle_download_danmaku = true;
+                    }
+                    if ui
+                        .add_enabled_ui(!danmaku_export_active && can_download_episode, |ui| {
+                            chip(ui, p, &translate("仅下本集弹幕"), false)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        action_danmaku_current = true;
+                    }
+                    if ui
+                        .add_enabled_ui(!danmaku_export_active && has_playable_episodes, |ui| {
+                            chip(ui, p, &translate("仅下全剧弹幕"), false)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        action_danmaku_all = true;
+                    }
+                }
+            });
+            if let Some(progress) = export_progress_view.as_ref() {
+                render_player_text_export_card(
+                    ui,
+                    p,
+                    progress,
+                    &mut action_export_pause_toggle,
+                    &mut action_export_cancel,
+                    &mut action_export_close,
+                    &mut action_export_open_folder,
+                );
+            }
+        });
+
         // Inline panels
         self.player_inline_panels(
             ui,
@@ -1508,27 +3010,112 @@ impl HgGuiApp {
                 self.player_sync_audio();
             }
         }
+        if let Some(size) = action_group_size {
+            self.apply_player_group_size(size, &sid);
+        }
+        if let Some(target) = action_group_jump {
+            action_group_switch_clear_watched = true;
+            self.player_change_episode_explicit(target);
+        }
+        if action_group_switch_clear_watched {
+            self.player.watched_in_group.clear();
+            self.player.group_end_pending = None;
+            self.player.group_movie_notice.clear();
+            self.player_ui.group_movie_next_check_ms = 0;
+        }
         if let Some(pos) = action_seek {
-            self.player.seek(pos);
+            if self.player.group_movie_active() {
+                self.player_ui.suppress_chapter_record = true;
+            }
+            self.player.seek_displayed(pos);
             self.player_ui.stop_audio();
             self.player_ui.stop_video_stream();
             self.player_sync_audio();
         }
+        if let Some(raw_value) = action_group_seek {
+            self.apply_player_group_seek(raw_value);
+        }
         if action_prev {
-            if self.player.prev_episode() {
-                self.player_ui.last_episode = 0;
+            let target = if self.player.grouping().is_some() {
+                self.player.grouping_prev_index()
             } else {
+                None
+            };
+            let moved = if self.player.grouping().is_some() {
+                target
+                    .map(|index| self.player_change_episode_explicit(index))
+                    .unwrap_or(false)
+            } else if self.player.prev_episode() {
+                self.player_ui.last_episode = 0;
+                true
+            } else {
+                false
+            };
+            if !moved {
                 self.player.toast = translate("已经是第一集");
                 self.player.toast_at_ms = now_ms();
             }
         }
         if action_next {
-            if self.player.next_episode() {
-                self.player_ui.last_episode = 0;
+            let target = if self.player.grouping().is_some() {
+                self.player.grouping_next_index()
             } else {
+                None
+            };
+            let moved = if self.player.grouping().is_some() {
+                target
+                    .map(|index| self.player_change_episode_explicit(index))
+                    .unwrap_or(false)
+            } else if self.player.next_episode() {
+                self.player_ui.last_episode = 0;
+                true
+            } else {
+                false
+            };
+            if !moved {
                 self.player.toast = translate("已经是最后一集");
                 self.player.toast_at_ms = now_ms();
             }
+        }
+        if action_download_single {
+            self.start_player_video_download(false);
+        }
+        if action_download_following {
+            self.start_player_video_download(true);
+        }
+        if action_toggle_download_danmaku {
+            let next = !self.player_export_danmaku_enabled();
+            self.set_player_export_danmaku(next);
+        }
+        if action_danmaku_current {
+            let label = translate(&format!("第 {} 集", self.player.current_index));
+            let targets = if self
+                .player
+                .episode()
+                .map(|episode| episode.locked)
+                .unwrap_or(true)
+            {
+                Vec::new()
+            } else {
+                vec![self.player.current_index]
+            };
+            self.start_player_danmaku_only(Some(targets), &label);
+        }
+        if action_danmaku_all {
+            let label = translate("全剧");
+            self.start_player_danmaku_only(None, &label);
+        }
+        if action_export_pause_toggle {
+            self.toggle_player_text_export_pause();
+        }
+        if action_export_cancel {
+            self.cancel_player_text_export();
+        }
+        if action_export_close {
+            self.player_ui.player_text_export = None;
+        }
+        if let Some(dir) = action_export_open_folder.take() {
+            self.open_player_export_folder(dir);
         }
         if let Some(faster) = action_rate_step {
             self.player.step_rate(faster, self.settings.speed_step);
@@ -1619,8 +3206,9 @@ impl HgGuiApp {
                     .episode()
                     .map(|e| e.vid.clone())
                     .unwrap_or_default();
-                let offset_ms = (self.player.position.max(0.0) * 1000.0).round() as u64;
-                let duration_ms = (self.player.duration.max(0.0) * 1000.0).round() as u64;
+                let offset_ms = (self.player.displayed_position().max(0.0) * 1000.0).round() as u64;
+                let duration_ms =
+                    (self.player.displayed_duration().max(0.0) * 1000.0).round() as u64;
                 match self
                     .backend
                     .send_danmaku_at(&sid, &vid, &text, offset_ms, duration_ms)
@@ -1725,6 +3313,9 @@ impl HgGuiApp {
             }
         }
         if action_clear_player {
+            if self.player.group_movie_id.is_some() || self.player.group_movie_url.is_some() {
+                self.release_player_group_movie(false, false);
+            }
             self.player_ui.stop_audio();
             self.player_save_progress(true);
             self.player = PlayerState::new();
@@ -1761,7 +3352,7 @@ impl HgGuiApp {
         }
         // Merge dialog
         if self.player.merge_dialog_open {
-            let mut open = self.player.merge_dialog_open;
+            let open = self.player.merge_dialog_open;
             let mut delete_sources = self.player.merge_delete_sources;
             let mut start = false;
             let mut close = false;
@@ -1982,6 +3573,7 @@ impl HgGuiApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn player_inline_panels(
         &mut self,
         ui: &mut egui::Ui,
@@ -2004,43 +3596,180 @@ impl HgGuiApp {
         ui.add_space(4.0);
         match panel.as_str() {
             "episodes" => {
+                let grouping = self.player.grouping();
+                let active_group = grouping
+                    .as_ref()
+                    .and_then(|grouping| grouping.groups.get(grouping.active_index).cloned());
+                let grouped = active_group.is_some();
+                let eps = self.player.episodes.clone();
+                let mut pick_group: Option<i64> = None;
                 card_frame(p).show(ui, |ui| {
-                    section_title(ui, p, "选集栏");
-                    let eps = self.player.episodes.clone();
+                    section_title(ui, p, &translate("选集栏"));
+                    if let (Some(grouping), Some(group)) = (&grouping, &active_group) {
+                        caption(
+                            ui,
+                            p,
+                            translate(&format!(
+                                "第 {} / {} 大集 · 原第 {} 集",
+                                group.number,
+                                grouping.groups.len(),
+                                group.range
+                            )),
+                        );
+                        egui::ScrollArea::horizontal()
+                            .id_salt("player-group-chips")
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for item in &grouping.groups {
+                                        let label = translate(&format!(
+                                            "大集 {} · {}",
+                                            item.number, item.range
+                                        ));
+                                        let resp = ui
+                                            .add_enabled_ui(!item.playable.is_empty(), |ui| {
+                                                chip(
+                                                    ui,
+                                                    p,
+                                                    &label,
+                                                    item.number == group.number,
+                                                )
+                                            })
+                                            .inner;
+                                        if resp.clicked() {
+                                            if let Some(first) = item.playable.first() {
+                                                pick_group = Some(first.vid_index);
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                    }
                     let mut pick: Option<i64> = None;
-                    egui::ScrollArea::vertical().id_salt("player-episodes").max_height(200.0).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for ep in eps {
-                                let active = ep.vid_index == self.player.current_index;
-                                let label = if ep.downloaded { format!("{} ↓", ep.vid_index) } else { format!("{}", ep.vid_index) };
-                                let btn = egui::Button::new(egui::RichText::new(label).size(12.0).color(if ep.locked { p.text_tertiary } else if active { p.accent_text } else { p.text }))
+                    let members: Vec<(i64, bool, bool)> = if let Some(group) = &active_group {
+                        group
+                            .members
+                            .iter()
+                            .map(|member| {
+                                let ep = eps
+                                    .iter()
+                                    .find(|episode| episode.vid_index == member.vid_index);
+                                (
+                                    member.vid_index,
+                                    ep.map(|episode| episode.locked)
+                                        .unwrap_or(member.locked),
+                                    ep.map(|episode| episode.downloaded).unwrap_or(false),
+                                )
+                            })
+                            .collect()
+                    } else {
+                        eps.iter()
+                            .map(|episode| {
+                                (episode.vid_index, episode.locked, episode.downloaded)
+                            })
+                            .collect()
+                    };
+                    egui::ScrollArea::vertical()
+                        .id_salt("player-episodes")
+                        .max_height(200.0)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for (vid_index, locked, downloaded) in members {
+                                    let active = vid_index == self.player.current_index;
+                                    let label = if downloaded {
+                                        format!("{vid_index} ↓")
+                                    } else {
+                                        format!("{vid_index}")
+                                    };
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(label).size(12.0).color(
+                                            if locked {
+                                                p.text_tertiary
+                                            } else if active {
+                                                p.accent_text
+                                            } else {
+                                                p.text
+                                            },
+                                        ),
+                                    )
                                     .fill(if active { p.accent_soft } else { p.inset })
-                                    .stroke(Stroke::new(1.0_f32, if active { p.accent_border } else { p.border_muted }));
-                                let resp = ui.add_enabled_ui(!ep.locked, |ui| ui.add_sized([40.0, 28.0], btn)).inner;
-                                if resp.on_hover_text(translate(if ep.locked { "来源未开放本集" } else if ep.downloaded { "已下载到本地" } else { "在线分集" })).clicked() {
-                                    pick = Some(ep.vid_index);
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if active {
+                                            p.accent_border
+                                        } else {
+                                            p.border_muted
+                                        },
+                                    ));
+                                    let resp = ui
+                                        .add_enabled_ui(!locked, |ui| {
+                                            ui.add_sized([40.0, 28.0], btn)
+                                        })
+                                        .inner;
+                                    if resp
+                                        .on_hover_text(translate(if locked {
+                                            "来源未开放本集"
+                                        } else if downloaded {
+                                            "已下载到本地"
+                                        } else {
+                                            "在线分集"
+                                        }))
+                                        .clicked()
+                                    {
+                                        pick = Some(vid_index);
+                                    }
                                 }
-                            }
+                            });
                         });
-                    });
                     if let Some(idx) = pick {
-                        if self.player.change_episode(idx) {
-                            self.player_ui.last_episode = 0;
-                            self.player_ui.stop_audio();
+                        if self.player_change_episode_explicit(idx) {
+                            self.player_save_progress(true);
+                        }
+                    }
+                    if let Some(idx) = pick_group {
+                        if self.player_change_episode_explicit(idx) {
+                            self.player.watched_in_group.clear();
+                            self.player.group_end_pending = None;
+                            self.player.group_movie_notice.clear();
+                            self.player_ui.group_movie_next_check_ms = 0;
                             self.player_save_progress(true);
                         }
                     }
                     ui.horizontal_wrapped(|ui| {
-                        if chip(ui, p, if self.player.auto_next { "连播 开" } else { "连播 关" }, self.player.auto_next).clicked() {
+                        let auto_next_label = format!(
+                            "{} {}",
+                            translate(if grouped { "跨组连播" } else { "连播" }),
+                            translate(if self.player.auto_next { "开" } else { "关" })
+                        );
+                        if chip(ui, p, &auto_next_label, self.player.auto_next).clicked() {
                             self.player.auto_next = !self.player.auto_next;
                         }
-                        if chip(ui, p, if self.player.cache_next { "缓存下集 开" } else { "缓存下集 关" }, self.player.cache_next).clicked() {
+                        let cache_label = format!(
+                            "{} {}",
+                            translate(if grouped {
+                                "缓存后续 2 大集"
+                            } else {
+                                "缓存下集"
+                            }),
+                            translate(if self.player.cache_next { "开" } else { "关" })
+                        );
+                        if chip(ui, p, &cache_label, self.player.cache_next).clicked() {
                             self.player.cache_next = !self.player.cache_next;
                         }
-                        if chip(ui, p, if self.player.auto_delete { "播完删除 开" } else { "播完删除 关" }, self.player.auto_delete).clicked() {
+                        let delete_label = format!(
+                            "{} {}",
+                            translate(if grouped { "组末清已看" } else { "播完删除" }),
+                            translate(if self.player.auto_delete { "开" } else { "关" })
+                        );
+                        if chip(ui, p, &delete_label, self.player.auto_delete).clicked() {
                             self.player.auto_delete = !self.player.auto_delete;
+                            self.player.watched_in_group.clear();
                         }
-                        if chip(ui, p, if self.player.compat_mode { "兼容播放 开" } else { "兼容播放 关" }, self.player.compat_mode).clicked() {
+                        let compat_label = format!(
+                            "{} {}",
+                            translate("兼容播放"),
+                            translate(if self.player.compat_mode { "开" } else { "关" })
+                        );
+                        if chip(ui, p, &compat_label, self.player.compat_mode).clicked() {
                             self.player.compat_mode = !self.player.compat_mode;
                         }
                         if chip(ui, p, "打开合并对话框", false).clicked() {
@@ -2050,7 +3779,7 @@ impl HgGuiApp {
                             self.player.selection_panel = None;
                         }
                     });
-                    caption(ui, p, "在线分集需要流媒体解码接入；下载完成后可直接播放本地文件并自动提取画面帧。");
+                    caption(ui, p, translate("在线分集需要流媒体解码接入；下载完成后可直接播放本地文件并自动提取画面帧。"));
                 });
             }
             "quality" => {
@@ -2121,7 +3850,7 @@ impl HgGuiApp {
                         {
                             toggle_enabled = true;
                         }
-                        let mut source = self.player.danmaku.source.clone();
+                        let source = self.player.danmaku.source.clone();
                         for (id, label) in [("official", "官方时间轴"), ("comments", "本集评论")]
                         {
                             if chip(ui, p, label, source == id).clicked() && source != id {
@@ -2552,10 +4281,10 @@ impl HgGuiApp {
                         }
                     });
                     if !self.player.enhancement_status.is_empty() {
-                        caption(ui, p, &translate(&self.player.enhancement_status));
+                        caption(ui, p, translate(&self.player.enhancement_status));
                     }
                     if !self.player_ui.notice.is_empty() {
-                        caption(ui, p, &translate(&self.player_ui.notice));
+                        caption(ui, p, translate(&self.player_ui.notice));
                     }
                 });
                 if close {
@@ -2597,7 +4326,7 @@ impl HgGuiApp {
                 if primary_button(ui, p, "加载并播放").clicked() {
                     load_local = Some(self.player_ui.local_path_input.trim().to_string());
                 }
-                if let Some(env_path) = std::env::var("HG_GUI_LOCAL_VIDEO").ok() {
+                if let Ok(env_path) = std::env::var("HG_GUI_LOCAL_VIDEO") {
                     if !env_path.is_empty() && chip(ui, p, "使用 HG_GUI_LOCAL_VIDEO", false).clicked() {
                         load_local = Some(env_path);
                     }
@@ -2791,6 +4520,340 @@ mod tests {
         app.player.floating = false;
         render(&mut app, &ctx);
         assert!(app.error_boundary.is_none());
+    }
+
+    #[test]
+    fn standalone_danmaku_export_transitions_against_demo_backend() {
+        let mut app = demo_app();
+        let dir = std::env::temp_dir().join(format!(
+            "hg-gui-player-export-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.backend
+            .save_settings(&json!({"root": dir.display().to_string()}))
+            .unwrap();
+        let sid = "7400000000000000004";
+        app.player.series_id = sid.into();
+        app.player.series_title = "长夜微光".into();
+        app.player.current_index = 1;
+        app.player.episodes = (1..=5)
+            .map(|index| crate::player::Episode {
+                vid: format!("{sid}-{index}"),
+                vid_index: index,
+                ..Default::default()
+            })
+            .collect();
+        app.player_ui.group_series_id = sid.into();
+
+        assert!(app.start_player_danmaku_only(Some(vec![1, 2, 3]), "全剧"));
+        let progress = app.player_ui.player_text_export.as_ref().unwrap();
+        assert_eq!(progress.status, "running");
+        assert_eq!(progress.total, 3);
+        let ctx = egui::Context::default();
+        app.poll_player_text_export_inner(&ctx, true);
+        let progress = app.player_ui.player_text_export.as_ref().unwrap();
+        assert_eq!(progress.status, "running");
+        assert_eq!(progress.done, 1);
+        assert_eq!(progress.percent, 33);
+        app.toggle_player_text_export_pause();
+        assert_eq!(
+            app.player_ui.player_text_export.as_ref().unwrap().status,
+            "paused"
+        );
+        app.poll_player_text_export_inner(&ctx, true);
+        let progress = app.player_ui.player_text_export.as_ref().unwrap();
+        assert_eq!(progress.status, "paused");
+        assert_eq!(progress.done, 1);
+        app.toggle_player_text_export_pause();
+        assert_eq!(
+            app.player_ui.player_text_export.as_ref().unwrap().status,
+            "running"
+        );
+        app.cancel_player_text_export();
+        let progress = app.player_ui.player_text_export.as_ref().unwrap();
+        assert_eq!(progress.status, "cancelled");
+        assert!(!progress.is_active());
+        app.poll_player_text_export_inner(&ctx, true);
+        assert_eq!(
+            app.player_ui.player_text_export.as_ref().unwrap().status,
+            "cancelled"
+        );
+
+        assert!(app.start_player_danmaku_only(Some(vec![1, 2]), "第 1 集起"));
+        app.poll_player_text_export_inner(&ctx, true);
+        assert_eq!(
+            app.player_ui.player_text_export.as_ref().unwrap().status,
+            "running"
+        );
+        app.poll_player_text_export_inner(&ctx, true);
+        let progress = app.player_ui.player_text_export.as_ref().unwrap();
+        assert_eq!(progress.status, "done");
+        assert_eq!(progress.done, 2);
+        assert_eq!(progress.percent, 100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn player_danmaku_toggle_persists_export_text_settings() {
+        let mut app = demo_app();
+        assert!(!app.player_export_danmaku_enabled());
+        app.set_player_export_danmaku(true);
+        assert!(app.player_export_danmaku_enabled());
+        assert_eq!(app.settings_value["export_text"]["danmaku"], true);
+        assert_eq!(app.backend.settings()["export_text"]["danmaku"], true);
+        app.set_player_export_danmaku(false);
+        assert!(!app.player_export_danmaku_enabled());
+        assert_eq!(app.backend.settings()["export_text"]["danmaku"], false);
+    }
+
+    #[test]
+    fn group_size_persists_and_group_movie_offsets_render_headlessly() {
+        let mut app = demo_app();
+        let ctx = egui::Context::default();
+        let sid = "7400000000000000001";
+        app.player.series_id = sid.into();
+        app.player.series_title = "春日来信".into();
+        app.player.episodes = (1..=10)
+            .map(|index| crate::player::Episode {
+                vid: format!("{sid}-{index}"),
+                vid_index: index,
+                ..Default::default()
+            })
+            .collect();
+        app.apply_player_group_size(3, sid);
+        assert_eq!(app.player.group_size, 3);
+        assert_eq!(
+            app.backend
+                .kv_get(&format!("hongguo:episode-group:{sid}"))
+                .as_deref(),
+            Some("3")
+        );
+        app.player_ui.group_series_id.clear();
+        app.player.group_size = 0;
+        app.player.group_draft = "10".into();
+        app.load_player_group_size();
+        assert_eq!(app.player.group_size, 3);
+        assert_eq!(app.player.group_draft, "3");
+
+        let clips = vec![
+            GroupMovieClipInfo {
+                index: 1,
+                vid: format!("{sid}-1"),
+                start: 0.0,
+                duration: 60.0,
+            },
+            GroupMovieClipInfo {
+                index: 2,
+                vid: format!("{sid}-2"),
+                start: 60.0,
+                duration: 60.0,
+            },
+            GroupMovieClipInfo {
+                index: 3,
+                vid: format!("{sid}-3"),
+                start: 120.0,
+                duration: 60.0,
+            },
+        ];
+        app.player.current_index = 2;
+        app.player.target_vid_index = 2;
+        app.player
+            .apply_group_movie("g1", "/tmp/mock-group.mp4", clips);
+        app.player.position = 90.0;
+        app.player.status = PlaybackStatus::Ready;
+        app.player.paused = true;
+        app.player_ui.group_series_id = sid.into();
+        app.player_ui.last_series = sid.into();
+        app.player_ui.last_episode = 2;
+        app.page = Page::Player;
+        render(&mut app, &ctx);
+        assert!(app.error_boundary.is_none());
+        assert!((app.player.displayed_position() - 30.0).abs() < 0.001);
+        app.release_player_group_movie(false, false);
+        assert!(app.player.group_movie_url.is_none());
+        assert!(app.player.group_movie_id.is_none());
+    }
+
+    #[test]
+    fn group_movie_prepares_and_falls_back_on_error() {
+        let mut app = demo_app();
+        let ctx = egui::Context::default();
+        let sid = "7400000000000000004";
+        app.player.series_id = sid.into();
+        app.player.series_title = "长夜微光".into();
+        app.player.episodes = (1..=2)
+            .map(|index| crate::player::Episode {
+                vid: format!("{sid}-{index}"),
+                vid_index: index,
+                online_url: Some(format!("https://example.com/{index}.mp4")),
+                ..Default::default()
+            })
+            .collect();
+        app.player.current_index = 1;
+        app.player.target_vid_index = 1;
+        app.player.status = PlaybackStatus::Ready;
+        app.player.paused = true;
+        app.player.duration = 60.0;
+        app.player.group_size = 2;
+        app.player.group_draft = "2".into();
+        app.player_ui.group_series_id = sid.into();
+        app.player_ui.last_series = sid.into();
+        app.player_ui.last_episode = 1;
+        app.page = Page::Player;
+        render(&mut app, &ctx);
+        assert!(app.error_boundary.is_none());
+        assert!(app.player.group_movie_url.is_some());
+        assert_eq!(app.player.group_movie_clips.len(), 2);
+
+        app.player.status = PlaybackStatus::Error("broken".into());
+        render(&mut app, &ctx);
+        assert!(app.error_boundary.is_none());
+        assert!(app.player.group_movie_url.is_none());
+        assert!(app.player.group_movie_id.is_none());
+        assert!(!app.player.toast.is_empty());
+    }
+
+    #[test]
+    fn group_end_with_auto_delete_records_cleanup_report() {
+        let mut app = demo_app();
+        let ctx = egui::Context::default();
+        let sid = "7400000000000000004";
+        app.player.series_id = sid.into();
+        app.player.series_title = "长夜微光".into();
+        app.player.episodes = (1..=3)
+            .map(|index| crate::player::Episode {
+                vid: format!("{sid}-{index}"),
+                vid_index: index,
+                online_url: Some(format!("https://example.com/{index}.mp4")),
+                ..Default::default()
+            })
+            .collect();
+        app.player.current_index = 2;
+        app.player.target_vid_index = 2;
+        app.player.group_size = 2;
+        app.player.group_draft = "2".into();
+        app.player.auto_delete = true;
+        app.player.auto_next = false;
+        app.player.status = PlaybackStatus::Ready;
+        app.player.paused = true;
+        app.player.duration = 10.0;
+        app.player.position = 9.99;
+        app.player.group_movie_id = Some("g-cleanup".into());
+        app.player.group_movie_url = Some("/tmp/mock-group-cleanup.mp4".into());
+        app.player.group_movie_clips = vec![
+            GroupMovieClipInfo {
+                index: 1,
+                vid: format!("{sid}-1"),
+                start: 0.0,
+                duration: 60.0,
+            },
+            GroupMovieClipInfo {
+                index: 2,
+                vid: format!("{sid}-2"),
+                start: 60.0,
+                duration: 60.0,
+            },
+        ];
+        app.player_ui.group_series_id = sid.into();
+        app.player_ui.last_series = sid.into();
+        app.player_ui.last_episode = 2;
+        app.player.paused = false;
+        app.player.duration = 120.0;
+        app.player.position = 119.99;
+        app.page = Page::Player;
+        render(&mut app, &ctx);
+        assert!(app.error_boundary.is_none());
+        let report = app.player.cleanup_report.as_ref().expect("cleanup report");
+        assert!(!report.label.is_empty());
+        assert_eq!(report.sid, sid);
+        assert!(app.player.watched_in_group.is_empty());
+    }
+
+    #[test]
+    fn modified_files_have_no_direct_untranslated_chinese_widget_strings() {
+        let files = [
+            ("player.rs", include_str!("../player.rs")),
+            ("pages/player.rs", include_str!("player.rs")),
+            ("pages/search.rs", include_str!("search.rs")),
+            ("pages/browse.rs", include_str!("browse.rs")),
+        ];
+        let helpers = [
+            "translate(",
+            "chip(",
+            "caption(",
+            "muted(",
+            "badge(",
+            "section_title(",
+            "primary_button(",
+            "danger_button(",
+            "page_header(",
+            "text_field(",
+            "poster_card(",
+            "toast(",
+            "kv_row(",
+        ];
+        let direct_calls = [
+            "RichText::new(",
+            "egui::Button::new(",
+            "Button::new(",
+            "ui.label(",
+            "ui.button(",
+            "on_hover_text(",
+            "selected_text(",
+            "selectable_label(",
+            "ui.checkbox(",
+            "hint_text(",
+        ];
+        for (name, source) in files {
+            let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+            let chars: Vec<char> = source.chars().collect();
+            let mut index = 0;
+            while index < chars.len() {
+                if chars[index] != '"' {
+                    index += 1;
+                    continue;
+                }
+                let start = index;
+                index += 1;
+                let mut literal = String::new();
+                while index < chars.len() {
+                    let ch = chars[index];
+                    if ch == '\\' {
+                        literal.push(ch);
+                        if index + 1 < chars.len() {
+                            literal.push(chars[index + 1]);
+                        }
+                        index += 2;
+                        continue;
+                    }
+                    if ch == '"' {
+                        break;
+                    }
+                    literal.push(ch);
+                    index += 1;
+                }
+                let end = (index + 1).min(chars.len());
+                let has_cjk = literal
+                    .chars()
+                    .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch));
+                if has_cjk {
+                    let window_start = start.saturating_sub(240);
+                    let window: String = chars[window_start..start].iter().collect();
+                    let translated = helpers.iter().any(|helper| window.contains(helper));
+                    let direct = direct_calls.iter().any(|call| window.contains(call));
+                    if direct && !translated {
+                        let line = chars[..start].iter().filter(|ch| **ch == '\n').count() + 1;
+                        panic!(
+                            "{name}:{line}: direct untranslated Chinese widget string {:?}",
+                            literal
+                        );
+                    }
+                }
+                index = end;
+            }
+        }
     }
 
     #[test]

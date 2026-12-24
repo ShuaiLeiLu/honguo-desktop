@@ -2,18 +2,163 @@
 //! episode range selection, quality/source export options, NAS export, season
 //! switcher and series picker modals.
 
-use crate::app::{Cmd, HgGuiApp, Page};
+use crate::app::{Cmd, HgGuiApp};
 use crate::models::{download_quality_label, parse_episode_range, DOWNLOAD_QUALITY_OPTIONS};
 use crate::pages::translate;
 use crate::pages::{
-    badge, caption, card_frame, chip, muted, page_header, poster_card, primary_button,
+    badge, caption, card_frame, chip, muted, poster_card, primary_button, progress_bar,
     section_title, text_field,
 };
 use crate::theme::Palette;
 use crate::util::{as_i64_value, jarr, jbool, ji64, jstr, jstr_list, now_ms, truncate_chars};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 pub const SEARCH_HISTORY_KEY: &str = "hongguo:search-history:v1";
+
+static SEARCH_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_search_request_id(prefix: &str) -> String {
+    let tick = SEARCH_REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{}-{tick}", now_ms())
+}
+
+pub(crate) fn is_hongguo_numeric_series_id(series_id: &str) -> bool {
+    let trimmed = series_id.trim();
+    (6..=30).contains(&trimmed.len()) && trimmed.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SearchExportProgress {
+    pub request_id: String,
+    pub series_id: String,
+    pub status: String,
+    pub kind_label: String,
+    pub done: i64,
+    pub total: i64,
+    pub percent: i64,
+    pub vid_index: Option<i64>,
+    pub items: i64,
+    pub directory: String,
+    pub message: String,
+    pub last_poll_ms: i64,
+}
+
+impl SearchExportProgress {
+    pub fn new(
+        request_id: impl Into<String>,
+        series_id: impl Into<String>,
+        kind_label: impl Into<String>,
+        total: i64,
+    ) -> Self {
+        Self {
+            request_id: request_id.into(),
+            series_id: series_id.into(),
+            status: "running".into(),
+            kind_label: kind_label.into(),
+            done: 0,
+            total: total.max(0),
+            percent: 0,
+            vid_index: None,
+            items: 0,
+            directory: String::new(),
+            message: String::new(),
+            last_poll_ms: 0,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self.status.as_str(), "running" | "paused")
+    }
+
+    pub fn apply_status(&mut self, status: &Value) {
+        let success = status
+            .get("success")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !success {
+            self.status = "error".into();
+            let err = jstr(status, "error");
+            if !err.is_empty() {
+                self.message = err;
+            } else if self.message.is_empty() {
+                self.message = "导出失败".into();
+            }
+            return;
+        }
+        let raw = jstr(status, "status");
+        let active = jbool(
+            status,
+            "active",
+            matches!(raw.as_str(), "running" | "paused"),
+        );
+        let paused = jbool(status, "paused", false) || raw == "paused";
+        let cancelled = jbool(status, "cancelled", false) || raw == "cancelled";
+        let failed = jbool(status, "failed", false) || raw == "error";
+        let next_status = if failed {
+            "error"
+        } else if cancelled {
+            "cancelled"
+        } else if paused && active {
+            "paused"
+        } else if active {
+            "running"
+        } else {
+            "done"
+        };
+        self.status = next_status.into();
+        self.done = ji64(status, "done", self.done);
+        self.total = ji64(status, "total", self.total);
+        let percent = ji64(
+            status,
+            "percent",
+            if self.total > 0 {
+                self.done.saturating_mul(100) / self.total
+            } else {
+                0
+            },
+        );
+        self.percent = percent.clamp(0, 100);
+        self.vid_index = status.get("vidIndex").and_then(|value| {
+            let index = as_i64_value(value);
+            (index > 0).then_some(index)
+        });
+        self.items = ji64(status, "items", self.items);
+        let directory = jstr(status, "directory");
+        if !directory.is_empty() {
+            self.directory = directory;
+        }
+        let error = jstr(status, "error");
+        if !error.is_empty() {
+            self.message = error;
+        }
+        if self.status == "done" {
+            if self.percent < 100 && self.total > 0 {
+                self.percent = 100;
+            }
+            if self.message.is_empty() {
+                self.message = "导出完成".into();
+            }
+        } else if self.status == "cancelled" {
+            if self.message.is_empty() {
+                self.message = "已取消弹幕下载".into();
+            }
+        } else if self.status == "error" && self.message.is_empty() {
+            self.message = "导出失败".into();
+        }
+    }
+
+    pub fn status_label(&self) -> String {
+        match self.status.as_str() {
+            "running" => translate("下载中"),
+            "paused" => translate("已暂停"),
+            "done" => translate("已完成"),
+            "cancelled" => translate("已取消"),
+            _ => translate("失败"),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SearchState {
@@ -51,6 +196,7 @@ pub struct SearchState {
     pub picker_error: String,
     pub query_placeholder_links: bool,
     pub notice: String,
+    pub export_progress: Option<SearchExportProgress>,
 }
 
 impl Default for SearchState {
@@ -90,12 +236,17 @@ impl Default for SearchState {
             picker_error: String::new(),
             query_placeholder_links: false,
             notice: String::new(),
+            export_progress: None,
         }
     }
 }
 
 impl SearchState {
+    pub fn clear_text_export(&mut self) {
+        self.export_progress = None;
+    }
     pub fn reset_selection(&mut self, focus_episode: i64) {
+        self.export_progress = None;
         let Some(detail) = self.detail.as_ref() else {
             return;
         };
@@ -181,6 +332,130 @@ pub(crate) fn series_picker_modal(
             }
         });
     chosen
+}
+
+fn search_export_kind_label(export: &Value) -> String {
+    let danmaku = export.get("danmaku").and_then(Value::as_bool) == Some(true);
+    let comments = export.get("comments").and_then(Value::as_bool) == Some(true);
+    let reviews = export.get("reviews").and_then(Value::as_bool) == Some(true);
+    if danmaku && comments {
+        translate("弹幕与评论")
+    } else if comments && !danmaku {
+        translate("评论")
+    } else if reviews && !danmaku && !comments {
+        translate("剧评")
+    } else {
+        translate("弹幕")
+    }
+}
+
+fn search_export_default_message(status: &str) -> String {
+    match status {
+        "cancelled" => translate("已取消弹幕下载"),
+        "error" => translate("导出失败"),
+        _ => translate("导出完成"),
+    }
+}
+
+fn render_search_export_card(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    progress: &SearchExportProgress,
+    action: &mut Option<String>,
+    open_folder: &mut Option<String>,
+) {
+    let (fg, bg) = match progress.status.as_str() {
+        "running" => (p.accent_text, p.accent_soft),
+        "paused" => (p.warning, p.warning_bg()),
+        "done" => (p.success, p.success_bg),
+        "error" => (p.danger, p.danger_bg),
+        _ => (p.text_secondary, p.inset),
+    };
+    crate::pages::inset_frame(p).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            badge(ui, p, &progress.status_label(), fg, bg);
+            let summary = if progress.is_active() {
+                let mut text = format!(
+                    "{} · {} / {} {}",
+                    translate(&progress.kind_label),
+                    progress.done,
+                    progress.total,
+                    translate("集")
+                );
+                if let Some(vid_index) = progress.vid_index.filter(|value| *value > 0) {
+                    text.push_str(&format!(" · {}", translate(&format!("第 {vid_index} 集"))));
+                }
+                if progress.items > 0 {
+                    text.push_str(&format!(
+                        " · {} {} {}",
+                        translate("已获取"),
+                        progress.items,
+                        translate("条")
+                    ));
+                }
+                text
+            } else if !progress.message.is_empty() {
+                translate(&progress.message)
+            } else {
+                search_export_default_message(&progress.status)
+            };
+            caption(ui, p, summary);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if progress.is_active() {
+                    if chip(ui, p, &translate("取消"), false).clicked() {
+                        *action = Some("cancel".into());
+                    }
+                    if chip(
+                        ui,
+                        p,
+                        &translate(if progress.status == "paused" {
+                            "继续"
+                        } else {
+                            "暂停"
+                        }),
+                        progress.status == "paused",
+                    )
+                    .clicked()
+                    {
+                        *action = Some(if progress.status == "paused" {
+                            "resume".into()
+                        } else {
+                            "pause".into()
+                        });
+                    }
+                } else if chip(ui, p, &translate("关闭"), false).clicked() {
+                    *action = Some("close".into());
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 52.0).max(100.0);
+            progress_bar(ui, p, progress.percent as f32 / 100.0, width);
+            ui.label(
+                egui::RichText::new(format!("{}%", progress.percent.clamp(0, 100)))
+                    .size(11.0)
+                    .color(p.text_secondary),
+            );
+        });
+        if !progress.directory.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                if chip(
+                    ui,
+                    p,
+                    &translate(&format!("保存到：{}", progress.directory)),
+                    false,
+                )
+                .on_hover_text(translate("点击打开保存文件夹"))
+                .clicked()
+                {
+                    *open_folder = Some(progress.directory.clone());
+                }
+                if chip(ui, p, &translate("打开文件夹"), false).clicked() {
+                    *open_folder = Some(progress.directory.clone());
+                }
+            });
+        }
+    });
 }
 
 impl HgGuiApp {
@@ -308,15 +583,281 @@ impl HgGuiApp {
             self.search.range_error = translate("请先选择至少一集");
             return;
         }
+        let sid = jstr(&detail, "series_id");
+        let title = jstr(&detail, "series_title");
+        let cover = jstr(&detail, "cover");
+        let want_export = is_hongguo_numeric_series_id(&sid)
+            && ["danmaku", "comments", "reviews"]
+                .iter()
+                .any(|key| export.get(*key).and_then(Value::as_bool) == Some(true));
+        if want_export {
+            let detail_eps = jarr(&detail, "episodes");
+            let selected_eps: Vec<Value> = episodes
+                .iter()
+                .filter_map(|index| {
+                    detail_eps
+                        .iter()
+                        .find(|episode| {
+                            ji64(episode, "vid_index", 0) == *index
+                                && !jbool(episode, "locked", false)
+                        })
+                        .cloned()
+                        .or_else(|| {
+                            (*index > 0).then(|| {
+                                json!({
+                                    "vid": format!("{sid}-{index}"),
+                                    "vid_index": index,
+                                    "title": "",
+                                })
+                            })
+                        })
+                })
+                .collect();
+            if selected_eps.is_empty() {
+                self.search.range_error = translate("没有可下载弹幕的分集");
+                return;
+            }
+            let request_id = next_search_request_id("batch");
+            let kind_label = search_export_kind_label(export);
+            self.search.export_progress = Some(SearchExportProgress::new(
+                request_id.clone(),
+                &sid,
+                kind_label,
+                episodes.len() as i64,
+            ));
+            let res = self.backend.download_action(
+                "download_batch",
+                &json!({
+                    "seriesId": sid,
+                    "seriesTitle": title,
+                    "cover": cover,
+                    "episodes": selected_eps,
+                    "quality": quality,
+                    "export": export,
+                    "requestId": request_id,
+                }),
+            );
+            if res.get("success") == Some(&Value::Bool(true)) {
+                self.search.error.clear();
+                let export_requested = jbool(&res, "exportRequested", false);
+                if export_requested {
+                    let returned_id = jstr(&res, "requestId");
+                    if let Some(progress) = self.search.export_progress.as_mut() {
+                        if progress.request_id == request_id && !returned_id.is_empty() {
+                            progress.request_id = returned_id;
+                        }
+                    }
+                    self.search.notice = translate(&format!(
+                        "已提交 {} 集下载任务（同步导出文字数据）",
+                        episodes.len()
+                    ));
+                } else {
+                    self.search.export_progress = None;
+                    self.search.notice =
+                        translate(&format!("已提交 {} 集下载任务", episodes.len()));
+                }
+                return;
+            }
+            self.search.export_progress = None;
+            let err = jstr(&res, "error");
+            self.search.error = translate(if err.is_empty() {
+                "提交下载失败"
+            } else {
+                &err
+            });
+            return;
+        }
         cmds.push(Cmd::QueueEpisodes {
-            series_id: jstr(&detail, "series_id"),
-            series_title: jstr(&detail, "series_title"),
-            cover: jstr(&detail, "cover"),
+            series_id: sid,
+            series_title: title,
+            cover,
             episodes: episodes.to_vec(),
             quality: quality.to_string(),
             export: export.clone(),
         });
         self.search.notice = translate(&format!("已提交 {} 集下载任务", episodes.len()));
+    }
+
+    pub(crate) fn poll_search_text_export(&mut self, ctx: &egui::Context) {
+        self.poll_search_text_export_inner(ctx, false);
+    }
+
+    pub(crate) fn poll_search_text_export_inner(&mut self, ctx: &egui::Context, force: bool) {
+        let Some(progress) = self.search.export_progress.as_ref() else {
+            return;
+        };
+        if !progress.is_active() {
+            return;
+        }
+        let now = now_ms();
+        if !force && progress.last_poll_ms != 0 && now - progress.last_poll_ms < 300 {
+            ctx.request_repaint_after(Duration::from_millis(300));
+            return;
+        }
+        let request_id = progress.request_id.clone();
+        let series_id = progress.series_id.clone();
+        let was_active = progress.is_active();
+        let res = self
+            .backend
+            .download_action("text_export_status", &json!({"requestId": request_id}));
+        let mut final_notice: Option<String> = None;
+        if let Some(progress) = self.search.export_progress.as_mut() {
+            if progress.request_id != request_id {
+                return;
+            }
+            progress.apply_status(&res);
+            progress.last_poll_ms = now;
+            if progress.series_id.is_empty() {
+                progress.series_id = series_id;
+            }
+            if was_active && !progress.is_active() {
+                let message = if progress.message.is_empty() {
+                    search_export_default_message(&progress.status)
+                } else {
+                    translate(&progress.message)
+                };
+                final_notice = Some(message);
+            }
+        }
+        if let Some(message) = final_notice {
+            self.search.notice = message;
+        }
+        if self
+            .search
+            .export_progress
+            .as_ref()
+            .map(|progress| progress.is_active())
+            .unwrap_or(false)
+        {
+            ctx.request_repaint_after(Duration::from_millis(300));
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
+    pub(crate) fn toggle_search_text_export_pause(&mut self) {
+        let Some(progress) = self.search.export_progress.as_ref() else {
+            return;
+        };
+        if !progress.is_active() {
+            return;
+        }
+        let paused = progress.status == "paused";
+        let request_id = progress.request_id.clone();
+        let op = if paused {
+            "resume_text_export"
+        } else {
+            "pause_text_export"
+        };
+        let res = self
+            .backend
+            .download_action(op, &json!({"requestId": request_id}));
+        if res.get("success") == Some(&Value::Bool(true)) {
+            if let Some(progress) = self.search.export_progress.as_mut() {
+                if progress.request_id == request_id {
+                    progress.status = if paused { "running" } else { "paused" }.into();
+                }
+            }
+        } else {
+            let err = jstr(&res, "error");
+            self.search.error = translate(if err.is_empty() { "操作失败" } else { &err });
+        }
+    }
+
+    pub(crate) fn cancel_search_text_export(&mut self) {
+        let Some(progress) = self.search.export_progress.as_ref() else {
+            return;
+        };
+        if !progress.is_active() {
+            return;
+        }
+        let request_id = progress.request_id.clone();
+        let res = self
+            .backend
+            .download_action("cancel_text_export", &json!({"requestId": request_id}));
+        if res.get("success") == Some(&Value::Bool(true)) {
+            if let Some(progress) = self.search.export_progress.as_mut() {
+                if progress.request_id == request_id {
+                    progress.status = "cancelled".into();
+                    progress.message = "已取消弹幕下载".into();
+                    progress.last_poll_ms = 0;
+                }
+            }
+        } else {
+            let err = jstr(&res, "error");
+            self.search.error = translate(if err.is_empty() { "取消失败" } else { &err });
+        }
+    }
+
+    pub(crate) fn open_search_export_folder(&mut self, dir: impl Into<String>) {
+        let dir = dir.into();
+        if dir.trim().is_empty() {
+            return;
+        }
+        let res = self
+            .backend
+            .download_action("open_export_folder", &json!({"dirPath": dir}));
+        if res.get("success") != Some(&Value::Bool(true)) {
+            let err = jstr(&res, "error");
+            self.search.error = translate(if err.is_empty() {
+                "无法打开文件夹"
+            } else {
+                &err
+            });
+        }
+    }
+
+    pub(crate) fn start_search_danmaku_only(
+        &mut self,
+        sid: &str,
+        title: &str,
+        episodes: Vec<Value>,
+    ) {
+        if !is_hongguo_numeric_series_id(sid) || episodes.is_empty() {
+            self.search.error = translate("没有可下载弹幕的分集");
+            return;
+        }
+        let request_id = next_search_request_id("dm");
+        let total = episodes.len() as i64;
+        self.search.export_progress = Some(SearchExportProgress::new(
+            request_id.clone(),
+            sid,
+            translate("弹幕"),
+            total,
+        ));
+        let res = self.backend.download_action(
+            "export_danmaku_only",
+            &json!({
+                "seriesId": sid,
+                "seriesTitle": title,
+                "episodes": episodes,
+                "requestId": request_id,
+            }),
+        );
+        if res.get("success") == Some(&Value::Bool(true)) {
+            let count = ji64(&res, "count", total);
+            let returned_id = jstr(&res, "requestId");
+            if let Some(progress) = self.search.export_progress.as_mut() {
+                if progress.request_id == request_id {
+                    progress.total = count;
+                    if !returned_id.is_empty() {
+                        progress.request_id = returned_id;
+                    }
+                }
+            }
+            self.search.error.clear();
+            self.search.notice = translate(&format!(
+                "已开始后台导出 {count} 集弹幕（不下载视频），完成后自动保存到剧集下载目录。"
+            ));
+        } else {
+            self.search.export_progress = None;
+            let err = jstr(&res, "error");
+            self.search.error = translate(if err.is_empty() {
+                "弹幕导出提交失败"
+            } else {
+                &err
+            });
+        }
     }
 
     pub(crate) fn search_page(
@@ -327,6 +868,7 @@ impl HgGuiApp {
         cmds: &mut Vec<Cmd>,
     ) {
         self.load_search_history();
+        self.poll_search_text_export(ctx);
         if !self.search.loaded && !self.search.keyword.trim().is_empty() {
             let kw = self.search.keyword.clone();
             self.run_search(&kw);
@@ -359,6 +901,9 @@ impl HgGuiApp {
         let mut open_seasons: Option<String> = None;
         let mut open_picker = false;
         let mut download_result_now: Option<(String, String)> = None;
+        let mut danmaku_only: Option<(String, String, Vec<Value>)> = None;
+        let mut export_action: Option<String> = None;
+        let mut export_open_dir: Option<String> = None;
 
         crate::pages::page_header(
             ui,
@@ -647,6 +1192,13 @@ impl HgGuiApp {
             let mut range_error = self.search.range_error.clone();
             let mut quality = self.search.quality.clone();
             let mut export = self.search.export.clone();
+            let detail_is_hongguo = is_hongguo_numeric_series_id(&sid);
+            let export_active = self
+                .search
+                .export_progress
+                .as_ref()
+                .map(|progress| progress.is_active())
+                .unwrap_or(false);
             ui.add_space(10.0);
             card_frame(p).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -834,6 +1386,42 @@ impl HgGuiApp {
                     if chip(ui, p, "继续播放", false).clicked() {
                         play_detail_now = true;
                     }
+                    if detail_is_hongguo {
+                        let label = translate(&format!("仅下载弹幕 ({}/{})", sel.len(), total_eps));
+                        let resp = ui
+                            .add_enabled_ui(!sel.is_empty() && !export_active, |ui| {
+                                chip(ui, p, &label, false)
+                            })
+                            .inner;
+                        if resp
+                            .on_hover_text(translate("只下载选中集数的弹幕文件，不下载视频"))
+                            .clicked()
+                        {
+                            let detail_eps = jarr(&detail, "episodes");
+                            let selected_eps: Vec<Value> = sel
+                                .iter()
+                                .filter_map(|index| {
+                                    detail_eps
+                                        .iter()
+                                        .find(|episode| {
+                                            ji64(episode, "vid_index", 0) == *index
+                                                && !jbool(episode, "locked", false)
+                                        })
+                                        .cloned()
+                                        .or_else(|| {
+                                            (*index > 0).then(|| {
+                                                json!({
+                                                    "vid": format!("{sid}-{index}"),
+                                                    "vid_index": index,
+                                                    "title": "",
+                                                })
+                                            })
+                                        })
+                                })
+                                .collect();
+                            danmaku_only = Some((sid.clone(), title.clone(), selected_eps));
+                        }
+                    }
                     if chip(ui, p, "复制分享链接", false).clicked() {
                         let link = crate::models::official_share_url(&sid);
                         ctx.copy_text(link.clone());
@@ -849,6 +1437,20 @@ impl HgGuiApp {
             self.search.range_error = range_error;
             self.search.quality = quality;
             self.search.export = export;
+            if let Some(progress) = self.search.export_progress.clone() {
+                if progress.series_id == sid || progress.series_id.is_empty() {
+                    ui.add_space(6.0);
+                    card_frame(p).show(ui, |ui| {
+                        render_search_export_card(
+                            ui,
+                            p,
+                            &progress,
+                            &mut export_action,
+                            &mut export_open_dir,
+                        );
+                    });
+                }
+            }
 
             if self.search.nas_open {
                 ui.add_space(6.0);
@@ -950,12 +1552,27 @@ impl HgGuiApp {
             }
             if clear_detail {
                 self.search.detail = None;
+                self.search.clear_text_export();
             }
             if let Some(sid) = open_seasons {
                 self.open_season_switcher(&sid);
             }
         }
 
+        if let Some((sid, title, episodes)) = danmaku_only.take() {
+            self.start_search_danmaku_only(&sid, &title, episodes);
+        }
+        if let Some(action) = export_action.take() {
+            match action.as_str() {
+                "pause" | "resume" => self.toggle_search_text_export_pause(),
+                "cancel" => self.cancel_search_text_export(),
+                "close" => self.search.clear_text_export(),
+                _ => {}
+            }
+        }
+        if let Some(dir) = export_open_dir.take() {
+            self.open_search_export_folder(dir);
+        }
         if open_picker {
             self.open_series_picker();
         }
@@ -1064,5 +1681,145 @@ impl HgGuiApp {
         if close {
             self.search.season_open = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::DemoBackend;
+    use crate::media::MockEngine;
+
+    fn demo_app() -> HgGuiApp {
+        let mut app = HgGuiApp::new(
+            Box::new(DemoBackend::new()),
+            Box::new(MockEngine::default()),
+        );
+        app.announcement.visible = false;
+        app.update.notice_visible = false;
+        app.smoke_frames = None;
+        app
+    }
+
+    #[test]
+    fn search_danmaku_export_transitions_against_demo_backend() {
+        let mut app = demo_app();
+        let dir = std::env::temp_dir().join(format!(
+            "hg-gui-search-export-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.backend
+            .save_settings(&json!({"root": dir.display().to_string()}))
+            .unwrap();
+        let sid = "7503745441910017049";
+        let episodes = vec![
+            json!({"vid": "7503780574541122622", "vid_index": 1, "title": ""}),
+            json!({"vid": "7503780574541122623", "vid_index": 2, "title": ""}),
+        ];
+        app.search.detail = Some(json!({
+            "series_id": sid,
+            "series_title": "演示剧",
+            "total": 2,
+            "episodes": episodes,
+        }));
+        app.search.detail_title = "演示剧".into();
+        app.search.reset_selection(1);
+        assert!(app.search.selected_episodes.contains(&1));
+
+        app.start_search_danmaku_only(sid, "演示剧", episodes.clone());
+        let progress = app.search.export_progress.as_ref().unwrap();
+        assert_eq!(progress.status, "running");
+        assert_eq!(progress.total, 2);
+        let ctx = egui::Context::default();
+        app.poll_search_text_export_inner(&ctx, true);
+        let progress = app.search.export_progress.as_ref().unwrap();
+        assert_eq!(progress.status, "running");
+        assert_eq!(progress.done, 1);
+        assert_eq!(progress.percent, 50);
+        assert!(progress.vid_index.is_some());
+        assert!(!progress.directory.is_empty());
+        app.toggle_search_text_export_pause();
+        assert_eq!(
+            app.search.export_progress.as_ref().unwrap().status,
+            "paused"
+        );
+        app.poll_search_text_export_inner(&ctx, true);
+        let progress = app.search.export_progress.as_ref().unwrap();
+        assert_eq!(progress.status, "paused");
+        assert_eq!(progress.done, 1);
+        app.toggle_search_text_export_pause();
+        assert_eq!(
+            app.search.export_progress.as_ref().unwrap().status,
+            "running"
+        );
+        app.poll_search_text_export_inner(&ctx, true);
+        let progress = app.search.export_progress.as_ref().unwrap();
+        assert_eq!(progress.status, "done");
+        assert_eq!(progress.percent, 100);
+        assert_eq!(progress.done, 2);
+
+        app.start_search_danmaku_only(sid, "演示剧", episodes);
+        app.poll_search_text_export_inner(&ctx, true);
+        app.cancel_search_text_export();
+        let progress = app.search.export_progress.as_ref().unwrap();
+        assert_eq!(progress.status, "cancelled");
+        assert!(!progress.is_active());
+        app.poll_search_text_export_inner(&ctx, true);
+        assert_eq!(
+            app.search.export_progress.as_ref().unwrap().status,
+            "cancelled"
+        );
+        app.search.reset_selection(1);
+        assert!(app.search.export_progress.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_batch_download_passes_request_id_and_tracks_export_progress() {
+        let mut app = demo_app();
+        let dir = std::env::temp_dir().join(format!(
+            "hg-gui-search-batch-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.backend
+            .save_settings(&json!({"root": dir.display().to_string()}))
+            .unwrap();
+        let sid = "7503745441910017049";
+        let episodes = vec![
+            json!({"vid": "7503780574541122622", "vid_index": 1, "title": ""}),
+            json!({"vid": "7503780574541122623", "vid_index": 2, "title": ""}),
+        ];
+        app.search.detail = Some(json!({
+            "series_id": sid,
+            "series_title": "演示剧",
+            "total": 2,
+            "episodes": episodes,
+        }));
+        app.search.detail_title = "演示剧".into();
+        app.search.reset_selection(1);
+        let mut cmds = Vec::new();
+        app.submit_search_detail(
+            &[1, 2],
+            "auto",
+            &json!({"danmaku": true, "comments": false, "reviews": false}),
+            &mut cmds,
+        );
+        assert!(cmds.is_empty(), "batch export goes through download_action");
+        let progress = app.search.export_progress.as_ref().unwrap();
+        assert_eq!(progress.status, "running");
+        assert_eq!(progress.total, 2);
+        assert!(!progress.request_id.is_empty());
+        assert_eq!(progress.series_id, sid);
+        let ctx = egui::Context::default();
+        app.poll_search_text_export_inner(&ctx, true);
+        app.poll_search_text_export_inner(&ctx, true);
+        let progress = app.search.export_progress.as_ref().unwrap();
+        assert_eq!(progress.status, "done");
+        assert_eq!(progress.percent, 100);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

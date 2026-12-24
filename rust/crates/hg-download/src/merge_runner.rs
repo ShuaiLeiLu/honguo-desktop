@@ -167,13 +167,12 @@ pub fn publish_merged_output(source: &Path, destination: &Path) -> Result<(), st
 // ===================== Merge execution =====================
 
 use crate::merge_plan::{build_merge_plan, can_use_hardware_frames, read_merge_info};
-use hg_media::ffmpeg::{
-    local_media_env, parse_progress_output, pick_h264_encoder, probe_video_info_json, ProcessRunner,
-};
-use std::collections::HashSet;
+use hg_media::ffmpeg::{local_media_env, pick_h264_encoder, probe_video_info_json, ProcessRunner};
+use hg_media::hardware::{hardware_encoder_input_args, platform_h264_candidates};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn merge_now_ms() -> i64 {
@@ -309,6 +308,162 @@ fn platform_name() -> &'static str {
     }
 }
 
+fn merge_encoder_cache() -> &'static Mutex<HashMap<String, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn clear_merge_encoder_cache() {
+    merge_encoder_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+}
+
+/// Removes cached picks for `ffmpeg_path` that selected `failed_encoder`.
+pub fn invalidate_merge_encoder_cache(ffmpeg_path: &str, failed_encoder: &str) {
+    let prefix = format!("{ffmpeg_path}::");
+    let mut cache = merge_encoder_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    cache.retain(|key, value| !(key.starts_with(&prefix) && value == failed_encoder));
+}
+
+/// Matches `pickMergeH264Encoder`: honors the user's `download_encoder`
+/// preference, probes candidates on a synthetic clip, caches the result and
+/// falls back to libx264.
+pub fn pick_merge_h264_encoder(
+    runner: &dyn ProcessRunner,
+    ffmpeg_path: &str,
+    platform: &str,
+    download_encoder: Option<&str>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<String, String> {
+    let pref = download_encoder
+        .filter(|value| !value.is_empty())
+        .unwrap_or("auto")
+        .trim()
+        .to_lowercase();
+    let cache_key = format!("{ffmpeg_path}::{pref}");
+    if let Some(cached) = merge_encoder_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&cache_key)
+        .cloned()
+    {
+        return Ok(cached);
+    }
+    let cancelled = || {
+        cancel
+            .as_ref()
+            .map(|flag| flag.load(Ordering::SeqCst))
+            .unwrap_or(false)
+    };
+    if cancelled() {
+        return Err("已取消".into());
+    }
+    let env = merge_env(ffmpeg_path, platform);
+    let listed = runner.run(
+        ffmpeg_path,
+        &["-hide_banner".into(), "-encoders".into()],
+        Some(&env),
+        20000,
+        cancel.clone(),
+    );
+    if cancelled() {
+        return Err("已取消".into());
+    }
+    let list = listed.stdout;
+    let hw_candidates: Vec<String> = if pref == "cpu" {
+        Vec::new()
+    } else {
+        platform_h264_candidates(platform)
+            .iter()
+            .map(|name| name.to_string())
+            .collect()
+    };
+    let preferred_hw = if !pref.is_empty() && pref != "auto" && pref != "cpu" {
+        format!("h264_{pref}")
+    } else {
+        String::new()
+    };
+    let ordered_hw: Vec<String> =
+        if !preferred_hw.is_empty() && hw_candidates.contains(&preferred_hw) {
+            let mut ordered = vec![preferred_hw.clone()];
+            ordered.extend(
+                hw_candidates
+                    .iter()
+                    .filter(|name| **name != preferred_hw)
+                    .cloned(),
+            );
+            ordered
+        } else {
+            hw_candidates.clone()
+        };
+    let sw_candidates: Vec<&str> = if platform == "linux" {
+        vec!["libx264", "libopenh264"]
+    } else {
+        vec!["libx264"]
+    };
+    let mut candidates: Vec<String> = Vec::new();
+    for name in ordered_hw
+        .into_iter()
+        .chain(sw_candidates.into_iter().map(|name| name.to_string()))
+    {
+        if !candidates.contains(&name) && list.contains(&name) {
+            candidates.push(name);
+        }
+    }
+    if !candidates
+        .iter()
+        .any(|name| name == "libx264" || name == "libopenh264")
+    {
+        candidates.push("libx264".into());
+    }
+    let probe_plan = json!({"fps": 30, "videoBitrate": 4000000});
+    let mut picked = String::new();
+    for encoder in candidates {
+        if cancelled() {
+            return Err("已取消".into());
+        }
+        let is_hw = hw_candidates.contains(&encoder);
+        let mut args: Vec<String> = vec!["-hide_banner".into(), "-v".into(), "error".into()];
+        if is_hw {
+            args.extend(hardware_encoder_input_args(&encoder));
+        }
+        args.extend(
+            [
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=256x256:d=0.1:r=24",
+                "-frames:v",
+                "2",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+        args.extend(build_merge_video_encoder_args(&encoder, &probe_plan, false));
+        args.extend(["-f", "null", "-"].iter().map(|s| s.to_string()));
+        let result = runner.run(ffmpeg_path, &args, Some(&env), 15000, cancel.clone());
+        if cancelled() {
+            return Err("已取消".into());
+        }
+        if result.ok() {
+            picked = encoder;
+            break;
+        }
+    }
+    if picked.is_empty() {
+        picked = "libx264".into();
+    }
+    merge_encoder_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(cache_key, picked.clone());
+    Ok(picked)
+}
+
 fn run_ffmpeg(
     runner: &dyn ProcessRunner,
     executable: &str,
@@ -370,6 +525,84 @@ fn run_ffmpeg(
     Ok(())
 }
 
+pub type MergePlan = Value;
+
+fn js_number_text(value: f64) -> String {
+    if value.is_finite() && value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
+    }
+}
+
+/// Ports `buildMergeVideoEncoderArgs` from `src/native/merge-runner.js`.
+pub fn build_merge_video_encoder_args(
+    encoder: &str,
+    plan: &MergePlan,
+    hardware_frames: bool,
+) -> Vec<String> {
+    let fps = plan.get("fps").and_then(Value::as_f64).unwrap_or(30.0);
+    let bitrate = plan
+        .get("videoBitrate")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let vf = format!(
+        "setsar=1,fps={},settb=1/90000,setpts=PTS-STARTPTS{}",
+        js_number_text(fps),
+        if encoder == "h264_vaapi" {
+            ",format=nv12,hwupload"
+        } else {
+            ""
+        }
+    );
+    let mut args: Vec<String> = vec!["-vf".into(), vf, "-c:v".into(), encoder.to_string()];
+    if encoder == "libx264" {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let sw_threads = (cpus / 2).clamp(4, 8);
+        args.extend([
+            "-preset".into(),
+            "veryfast".into(),
+            "-threads".into(),
+            sw_threads.to_string(),
+        ]);
+    } else if encoder == "h264_nvenc" {
+        args.extend(["-preset".into(), "p4".into()]);
+    } else if encoder == "h264_amf" {
+        args.extend(["-quality".into(), "speed".into()]);
+    } else if encoder == "h264_qsv" {
+        args.extend(["-preset".into(), "veryfast".into()]);
+    }
+    args.extend([
+        "-b:v".into(),
+        js_number_text(bitrate),
+        "-maxrate".into(),
+        js_number_text(bitrate * 1.5),
+        "-bufsize".into(),
+        js_number_text(bitrate * 3.0),
+    ]);
+    if encoder != "libopenh264" {
+        args.extend(["-profile:v".into(), "high".into()]);
+    }
+    if !hardware_frames && encoder != "h264_vaapi" {
+        args.extend([
+            "-pix_fmt".into(),
+            if encoder == "h264_qsv" {
+                "nv12".into()
+            } else {
+                "yuv420p".into()
+            },
+        ]);
+    }
+    if encoder != "h264_mf" {
+        args.extend(["-bf".into(), "0".into()]);
+    }
+    args.extend(["-g".into(), (fps * 2.0).round().to_string()]);
+    args
+}
+
+#[allow(clippy::too_many_arguments)]
 fn normalize_episode_args(
     info: &Value,
     index: usize,
@@ -380,6 +613,9 @@ fn normalize_episode_args(
     hardware_frames: bool,
 ) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
+    if !hardware_frames && plan["videoMode"] == "encode" {
+        args.extend(hardware_encoder_input_args(encoder));
+    }
     if hardware_frames {
         args.extend(
             [
@@ -409,42 +645,12 @@ fn normalize_episode_args(
             args.extend(["-map".into(), "1:a:0".into()]);
         }
     }
-    let fps = plan["fps"].as_f64().unwrap_or(30.0);
     if plan["videoMode"] == "encode" {
-        args.extend([
-            "-vf".into(),
-            format!("setsar=1,fps={fps},settb=1/90000,setpts=PTS-STARTPTS"),
-            "-c:v".into(),
-            encoder.to_string(),
-        ]);
-        if encoder == "libx264" {
-            args.extend([
-                "-preset".into(),
-                "veryfast".into(),
-                "-threads".into(),
-                "4".into(),
-            ]);
-        }
-        let bitrate = plan["videoBitrate"].as_f64().unwrap_or(0.0);
-        args.extend([
-            "-b:v".into(),
-            format!("{}", bitrate as i64),
-            "-maxrate".into(),
-            format!("{}", (bitrate * 1.5) as i64),
-            "-bufsize".into(),
-            format!("{}", (bitrate * 3.0) as i64),
-            "-profile:v".into(),
-            "high".into(),
-        ]);
-        if !hardware_frames {
-            args.extend(["-pix_fmt".into(), "yuv420p".into()]);
-        }
-        args.extend([
-            "-bf".into(),
-            "0".into(),
-            "-g".into(),
-            format!("{}", (fps * 2.0).round() as i64),
-        ]);
+        args.extend(build_merge_video_encoder_args(
+            encoder,
+            plan,
+            hardware_frames,
+        ));
     } else {
         args.extend(["-c:v".into(), "copy".into()]);
         if plan["videoContainer"] == "mpegts" {
@@ -525,7 +731,7 @@ fn concat_args(list_path: &Path, output: &Path, video_tag: Option<&str>) -> Vec<
 /// Executes `runMerge` from `src/native/merge-runner.js`. `task` is the
 /// persisted merge task object with `id`, `output`, `startTime`, `totalBytes`.
 /// Returns Err with the original error message; the caller sets final status.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn run_merge(
     task: &mut Value,
     ordered: &[MergeEpisode],
@@ -540,6 +746,7 @@ pub fn run_merge(
     cancel: Arc<AtomicBool>,
     update: &mut dyn FnMut(&Value),
     mut statfs_free: Option<&mut dyn FnMut(&Path) -> Option<(u64, u64)>>,
+    mut on_encoder_fallback: Option<&mut dyn FnMut(&str)>,
 ) -> Result<(), String> {
     let start_time = task
         .get("startTime")
@@ -863,7 +1070,7 @@ pub fn run_merge(
                         let speed =
                             processed / ((merge_now_ms() - started) as f64 / 1000.0).max(0.1);
                         let eta = if speed > 0.0 {
-                            ((total_duration - processed).max(0.0) / speed)
+                            (total_duration - processed).max(0.0) / speed
                         } else {
                             0.0
                         };
@@ -896,6 +1103,9 @@ pub fn run_merge(
                             );
                         }
                     } else {
+                        if let Some(callback) = on_encoder_fallback.as_mut() {
+                            callback(encoder.as_deref().unwrap_or("libx264"));
+                        }
                         encoder = Some("libx264".into());
                         if let Some(obj) = task.as_object_mut() {
                             obj.insert(
@@ -1058,6 +1268,7 @@ pub fn verify_merge_output(
 /// Validate merge output then optionally delete source records. Returns a JSON
 /// patch containing `verified`, `fileIdentity`, `cleanedCount`, `cleanedBytes`,
 /// `cleanupWarning`.
+#[allow(clippy::too_many_arguments)]
 pub fn finish_merged_task(
     task: &mut Value,
     probe: &mut dyn FnMut(&str, &str) -> Option<Value>,
@@ -1166,7 +1377,7 @@ mod tests {
         fs::write(unmarked.join("0.mp4"), "unmarked").unwrap();
         fs::write(mixed.join(MERGE_OWNER_FILE), "hongguo-merge-v1:fixture\n").unwrap();
         fs::write(mixed.join("notes.txt"), "foreign").unwrap();
-        cleanup_merge_temps(&[root.clone()]).unwrap();
+        cleanup_merge_temps(std::slice::from_ref(&root)).unwrap();
         assert!(!owned.exists());
         assert!(unmarked.join("0.mp4").exists());
         assert!(mixed.join("notes.txt").exists());
@@ -1193,7 +1404,7 @@ mod tests {
     impl ProcessRunner for MergeMockRunner {
         fn run(
             &self,
-            executable: &str,
+            _executable: &str,
             args: &[String],
             _env: Option<&std::collections::HashMap<String, String>>,
             _timeout: u64,
@@ -1283,6 +1494,7 @@ mod tests {
             cancel.clone(),
             &mut update,
             Some(&mut free),
+            None,
         )
         .unwrap();
         assert_eq!(fs::read(&output).unwrap(), b"merged-video-output");
@@ -1326,6 +1538,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             &mut update,
             Some(&mut free_low),
+            None,
         )
         .unwrap_err();
         assert!(err.starts_with("磁盘空间不足：需要约 "));
@@ -1346,9 +1559,127 @@ mod tests {
             Arc::new(AtomicBool::new(true)),
             &mut update,
             Some(&mut free),
+            None,
         )
         .unwrap_err();
         assert_eq!(err, "已取消");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_merge_video_encoder_args_configures_hardware_and_software() {
+        let plan = json!({"fps": 30, "videoBitrate": 4000000});
+        let nvenc = build_merge_video_encoder_args("h264_nvenc", &plan, false);
+        assert!(nvenc.contains(&"h264_nvenc".to_string()));
+        assert!(nvenc.windows(2).any(|w| w == ["-preset", "p4"]));
+        assert!(nvenc.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+        assert!(nvenc.windows(2).any(|w| w == ["-bf", "0"]));
+        assert!(nvenc.windows(2).any(|w| w == ["-g", "60"]));
+        assert!(nvenc.windows(2).any(|w| w == ["-maxrate", "6000000"]));
+        assert!(nvenc.windows(2).any(|w| w == ["-bufsize", "12000000"]));
+
+        let vaapi = build_merge_video_encoder_args("h264_vaapi", &plan, false);
+        let vf_index = vaapi.iter().position(|a| a == "-vf").unwrap();
+        assert!(vaapi[vf_index + 1].ends_with("format=nv12,hwupload"));
+        assert!(!vaapi.contains(&"-pix_fmt".to_string()));
+
+        let qsv = build_merge_video_encoder_args("h264_qsv", &plan, false);
+        assert!(qsv.windows(2).any(|w| w == ["-preset", "veryfast"]));
+        assert!(qsv.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+
+        let mf = build_merge_video_encoder_args("h264_mf", &plan, false);
+        assert!(!mf.contains(&"-bf".to_string()));
+
+        let openh264 = build_merge_video_encoder_args("libopenh264", &plan, false);
+        assert!(!openh264.contains(&"-profile:v".to_string()));
+
+        let sw = build_merge_video_encoder_args("libx264", &plan, false);
+        assert!(sw.windows(2).any(|w| w == ["-preset", "veryfast"]));
+        assert!(sw.contains(&"-threads".to_string()));
+
+        // Hardware frames keep the pixel format implicit.
+        let hw_frames = build_merge_video_encoder_args("h264_nvenc", &plan, true);
+        assert!(!hw_frames.contains(&"-pix_fmt".to_string()));
+    }
+
+    #[test]
+    fn pick_merge_h264_encoder_honors_preference_and_invalidates_cache() {
+        clear_merge_encoder_cache();
+        let runner = MergeMockRunner {
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        // Listing advertises NVENC + AMF + libx264; probes fail for NVENC only.
+        struct PickRunner {
+            calls: std::sync::Mutex<Vec<Vec<String>>>,
+        }
+        impl ProcessRunner for PickRunner {
+            fn run(
+                &self,
+                _executable: &str,
+                args: &[String],
+                _env: Option<&std::collections::HashMap<String, String>>,
+                _timeout: u64,
+                _cancel: Option<Arc<AtomicBool>>,
+            ) -> hg_media::ffmpeg::ProcessOutput {
+                self.calls.lock().unwrap().push(args.to_vec());
+                if args.contains(&"-encoders".to_string()) {
+                    return hg_media::ffmpeg::ProcessOutput {
+                        code: Some(0),
+                        stdout: " V....D h264_nvenc NVIDIA\n V....D h264_amf AMD\n V....D libx264 x264\n".into(),
+                        ..Default::default()
+                    };
+                }
+                if args.contains(&"h264_nvenc".to_string()) {
+                    return hg_media::ffmpeg::ProcessOutput {
+                        code: Some(1),
+                        stderr: "Cannot load nvcuda.dll".into(),
+                        ..Default::default()
+                    };
+                }
+                hg_media::ffmpeg::ProcessOutput {
+                    code: Some(0),
+                    ..Default::default()
+                }
+            }
+        }
+        let pick_runner = PickRunner {
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let picked =
+            pick_merge_h264_encoder(&pick_runner, "/ffmpeg-a", "win32", Some("auto"), None)
+                .unwrap();
+        assert_eq!(picked, "h264_amf");
+        // Cached: second call does not spawn new probes.
+        let call_count = pick_runner.calls.lock().unwrap().len();
+        assert_eq!(
+            pick_merge_h264_encoder(&pick_runner, "/ffmpeg-a", "win32", Some("auto"), None)
+                .unwrap(),
+            "h264_amf"
+        );
+        assert_eq!(pick_runner.calls.lock().unwrap().len(), call_count);
+        invalidate_merge_encoder_cache("/ffmpeg-a", "h264_amf");
+        assert_eq!(
+            pick_merge_h264_encoder(&pick_runner, "/ffmpeg-a", "win32", Some("auto"), None)
+                .unwrap(),
+            "h264_amf"
+        );
+        assert!(pick_runner.calls.lock().unwrap().len() > call_count);
+        // CPU preference never probes hardware and selects libx264.
+        clear_merge_encoder_cache();
+        let before_cpu = pick_runner.calls.lock().unwrap().len();
+        assert_eq!(
+            pick_merge_h264_encoder(&pick_runner, "/ffmpeg-b", "win32", Some("cpu"), None).unwrap(),
+            "libx264"
+        );
+        let all_cpu_calls = pick_runner.calls.lock().unwrap();
+        let cpu_calls = &all_cpu_calls[before_cpu..];
+        assert!(!cpu_calls
+            .iter()
+            .any(|args| args.contains(&"h264_nvenc".to_string())
+                && !args.contains(&"-encoders".to_string())));
+        assert!(cpu_calls
+            .iter()
+            .any(|args| args.contains(&"libx264".to_string())));
+        let _ = runner;
     }
 }

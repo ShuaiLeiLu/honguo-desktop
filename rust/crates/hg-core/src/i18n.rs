@@ -583,7 +583,7 @@ const SUPPLEMENTAL_I18N: &[(&str, &str, &str)] = &[
     (r#"发现续作"#, r#"發現續作"#, r#"Sequel found"#),
     (r#"发送失败"#, r#"傳送失敗"#, r#"Send failed"#),
     (r#"发送验证码"#, r#"傳送驗證碼"#, r#"Send code"#),
-    (r#"取消失败"#, r#"取消失敗"#, r#"Cancel failed"#),
+    (r#"取消失败"#, r#"取消失敗"#, r#"Failed to cancel"#),
     (
         r#"取消本页全选"#,
         r#"取消本頁全選"#,
@@ -2575,29 +2575,71 @@ fn normalize_key(text: &str) -> String {
 
 fn format_message_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\{(\d+)\}").unwrap())
+    RE.get_or_init(|| Regex::new(r"\{(\w+)\}").unwrap())
 }
 
-pub fn format_message(message: &str, values: Option<&[Value]>) -> String {
-    let Some(values) = values else {
-        return message.to_string();
-    };
+fn replace_placeholders(message: &str, mut resolve: impl FnMut(&str) -> Option<String>) -> String {
     let re = format_message_re();
     let mut out = String::with_capacity(message.len());
     let mut last = 0usize;
     for m in re.captures_iter(message) {
         let whole = m.get(0).unwrap();
         out.push_str(&message[last..whole.start()]);
-        let index: usize = m[1].parse().unwrap_or(usize::MAX);
-        match values.get(index) {
-            Some(Value::Null) | None => out.push_str(whole.as_str()),
-            Some(Value::String(text)) => out.push_str(text),
-            Some(other) => out.push_str(&other.to_string()),
+        let key = m.get(1).unwrap().as_str();
+        match resolve(key) {
+            Some(value) => out.push_str(&value),
+            None => out.push_str(whole.as_str()),
         }
         last = whole.end();
     }
     out.push_str(&message[last..]);
     out
+}
+
+pub fn format_message(message: &str, values: Option<&[Value]>) -> String {
+    let Some(values) = values else {
+        return message.to_string();
+    };
+    replace_placeholders(message, |key| {
+        let index = key.parse::<usize>().ok()?;
+        match values.get(index)? {
+            Value::Null => None,
+            Value::String(text) => Some(text.clone()),
+            other => Some(other.to_string()),
+        }
+    })
+}
+
+/// Named `{key}` placeholders, matching `formatMessage` in
+/// `src/i18n/translator.mjs` for object-style values.
+pub fn format_message_map(message: &str, values: &HashMap<String, String>) -> String {
+    replace_placeholders(message, |key| values.get(key).cloned())
+}
+
+pub fn format_message_named(message: &str, values: Option<&HashMap<String, String>>) -> String {
+    match values {
+        Some(values) => format_message_map(message, values),
+        None => message.to_string(),
+    }
+}
+
+/// `serde_json::Value` object/array variant mirroring JS `formatMessage`.
+pub fn format_message_object(message: &str, values: Option<&Value>) -> String {
+    let Some(values) = values else {
+        return message.to_string();
+    };
+    replace_placeholders(message, |key| {
+        let value = match values {
+            Value::Object(map) => map.get(key)?,
+            Value::Array(items) => items.get(key.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+        match value {
+            Value::Null => None,
+            Value::String(text) => Some(text.clone()),
+            other => Some(other.to_string()),
+        }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -2606,6 +2648,7 @@ struct Pattern {
     ids: Vec<String>,
     value: String,
     weight: usize,
+    first_char: Option<char>,
 }
 
 #[derive(Debug, Clone)]
@@ -2652,6 +2695,9 @@ fn full_numeric_placeholder_re() -> &'static Regex {
 }
 
 fn build_dynamic_template(key: &str, translation: &str) -> Option<DynamicTemplate> {
+    if !key.contains('{') {
+        return None;
+    }
     let mut regex_source = String::from("^");
     let mut names: Vec<(String, usize)> = Vec::new();
     let mut capture_count = 0usize;
@@ -2753,11 +2799,13 @@ impl Translator {
                     .chars()
                     .filter(|c| !c.is_ascii_digit() && *c != '{' && *c != '}')
                     .count();
+                let first_char = normalized.chars().next().filter(|ch| *ch != '{');
                 patterns.push(Pattern {
                     regex,
                     ids,
                     value: value.clone(),
                     weight,
+                    first_char,
                 });
             }
         }
@@ -2778,12 +2826,12 @@ impl Translator {
             .map(|translation| preserve_edge_whitespace(value, translation))
     }
 
-    fn translate_dynamic_template(
+    fn match_dynamic_template(
         &self,
         language: &str,
         value: &str,
         depth: usize,
-    ) -> Option<String> {
+    ) -> Option<(String, usize)> {
         for template in &self.dynamic_templates {
             let Some(caps) = template.regex.captures(value) else {
                 continue;
@@ -2809,7 +2857,48 @@ impl Translator {
                 last = m.end();
             }
             result.push_str(&template.translation[last..]);
-            return Some(result);
+            return Some((result, template.weight));
+        }
+        None
+    }
+
+    fn translate_dynamic_template(
+        &self,
+        language: &str,
+        value: &str,
+        depth: usize,
+    ) -> Option<String> {
+        self.match_dynamic_template(language, value, depth)
+            .map(|(translated, _)| translated)
+    }
+
+    fn match_pattern(&self, key: &str) -> Option<(String, usize)> {
+        for pattern in &self.patterns {
+            if let Some(first) = pattern.first_char {
+                if !key.starts_with(first) {
+                    continue;
+                }
+            }
+            if let Some(caps) = pattern.regex.captures(key) {
+                let mut output = pattern.value.clone();
+                let re = numeric_placeholder_re();
+                let mut result = String::new();
+                let mut last = 0usize;
+                for m in re.find_iter(&output) {
+                    result.push_str(&output[last..m.start()]);
+                    let id = m.as_str();
+                    if let Some(pos) = pattern.ids.iter().position(|item| item == id) {
+                        let matched = caps.get(pos + 1).map(|m| m.as_str()).unwrap_or(id);
+                        result.push_str(matched);
+                    } else {
+                        result.push_str(id);
+                    }
+                    last = m.end();
+                }
+                result.push_str(&output[last..]);
+                output = result;
+                return Some((output, pattern.weight));
+            }
         }
         None
     }
@@ -2832,27 +2921,8 @@ impl Translator {
         if let Some(translation) = self.english.get(&key) {
             return preserve_edge_whitespace(value, translation);
         }
-        for pattern in &self.patterns {
-            if let Some(caps) = pattern.regex.captures(&key) {
-                let mut output = pattern.value.clone();
-                let re = numeric_placeholder_re();
-                let mut result = String::new();
-                let mut last = 0usize;
-                for m in re.find_iter(&output) {
-                    result.push_str(&output[last..m.start()]);
-                    let id = m.as_str();
-                    if let Some(pos) = pattern.ids.iter().position(|item| item == id) {
-                        let matched = caps.get(pos + 1).map(|m| m.as_str()).unwrap_or(id);
-                        result.push_str(matched);
-                    } else {
-                        result.push_str(id);
-                    }
-                    last = m.end();
-                }
-                result.push_str(&output[last..]);
-                output = result;
-                return output;
-            }
+        if let Some((output, _)) = self.match_pattern(&key) {
+            return output;
         }
         value.to_string()
     }
@@ -3364,14 +3434,21 @@ fn translate_dynamic_core(
     if let Some(prefix) = translate_with_colon_prefix(language, translator, text, depth) {
         return prefix;
     }
-    if let Some(segments) = translate_segmented(language, translator, text, depth) {
-        return segments;
-    }
-    if let Some(template) = translator.translate_dynamic_template(language, text, depth) {
-        return template;
-    }
-    let via_translator = translator.translate(text, None);
-    if via_translator != text {
+    // Prefer a complete numeric template match before per-segment translation
+    // so structured messages such as "第 1 大集 · 1–10 集" are not split apart.
+    let numeric = translator
+        .match_pattern(&normalize_key(text))
+        .filter(|(translated, _)| translated != text);
+    if let Some((via_translator, numeric_weight)) = numeric {
+        if !text.contains(" · ") {
+            if let Some((template, template_weight)) =
+                translator.match_dynamic_template(language, text, depth)
+            {
+                if template_weight >= numeric_weight && template != text {
+                    return template;
+                }
+            }
+        }
         if let Some(prefix) =
             translate_with_colon_prefix(language, translator, &via_translator, depth)
         {
@@ -3381,6 +3458,12 @@ fn translate_dynamic_core(
             return segments;
         }
         return via_translator;
+    }
+    if let Some(segments) = translate_segmented(language, translator, text, depth) {
+        return segments;
+    }
+    if let Some(template) = translator.translate_dynamic_template(language, text, depth) {
+        return template;
     }
     text.to_string()
 }
@@ -3408,7 +3491,7 @@ mod tests {
     fn translator_matches_english_table_and_templates() {
         let translator = Translator::english();
         let en: HashMap<String, String> = load_json_map(EN_JSON);
-        assert_eq!(en.len(), 2460);
+        assert_eq!(en.len(), 2551);
         assert_eq!(translator.translate("发现短剧", None), en["发现短剧"]);
         assert_eq!(
             translator.translate("  发现短剧  ", None),
@@ -3436,7 +3519,7 @@ mod tests {
     fn zh_tw_translator_loads_complete_table() {
         let translator = Translator::zh_tw();
         let tw: HashMap<String, String> = load_json_map(ZH_TW_JSON);
-        assert_eq!(tw.len(), 2460);
+        assert_eq!(tw.len(), 2551);
         assert_eq!(translator.translate("发现短剧", None), tw["发现短剧"]);
         assert_eq!(
             translator.translate("继续观看 {0} 第{1}集", Some(&[json!("測試劇"), json!(3)])),
@@ -3507,6 +3590,281 @@ mod tests {
             "a x b 2 c {2}"
         );
         assert_eq!(format_message("plain", None), "plain");
+        assert_eq!(
+            format_message("safe {version} {0}", Some(&[json!("x")])),
+            "safe {version} x"
+        );
+    }
+
+    #[test]
+    fn formats_named_placeholders_like_translator_js() {
+        let mut values = HashMap::new();
+        values.insert("version".to_string(), "10.1".to_string());
+        assert_eq!(
+            format_message_map("当前 v{version}，已是最新版本", &values),
+            "当前 v10.1，已是最新版本"
+        );
+        assert_eq!(
+            format_message_named("当前 v{version}，已是最新版本", Some(&values)),
+            "当前 v10.1，已是最新版本"
+        );
+        assert_eq!(
+            format_message_map("safe {toString} {missing}", &values),
+            "safe {toString} {missing}"
+        );
+        let object = json!({"version": "10.1"});
+        assert_eq!(
+            format_message_object("当前 v{version}，已是最新版本", Some(&object)),
+            "当前 v10.1，已是最新版本"
+        );
+        assert_eq!(
+            format_message_object("safe {toString} {missing}", Some(&object)),
+            "safe {toString} {missing}"
+        );
+        assert_eq!(
+            format_message_object("x {0} y {1} z {missing}", Some(&json!(["a", null]))),
+            "x a y {1} z {missing}"
+        );
+        assert_eq!(
+            format_message_object("x {version}", Some(&json!("not-an-object"))),
+            "x {version}"
+        );
+        let english = Translator::english().translate("当前 v{version}，已是最新版本", None);
+        let zh_tw = Translator::zh_tw().translate("当前 v{version}，已是最新版本", None);
+        assert_eq!(english, "Current v{version}, up to date.");
+        assert_eq!(zh_tw, "目前 v{version}，已是最新版本");
+        assert_eq!(
+            format_message_map(&english, &values),
+            "Current v10.1, up to date."
+        );
+        assert_eq!(
+            format_message_map(&zh_tw, &values),
+            "目前 v10.1，已是最新版本"
+        );
+    }
+
+    #[test]
+    fn grouping_entries_and_templates_translate_trilingually() {
+        let entries = [
+            ("多集合一", "Group episodes", "多集合一"),
+            (
+                "大集播放进度",
+                "Group playback progress",
+                "大集播放進度",
+            ),
+            ("下一大集", "Next group", "下一大集"),
+            (
+                "当前大集 · 原集",
+                "Current group · Original episodes",
+                "目前大集 · 原集",
+            ),
+            (
+                "缓存后续 2 大集",
+                "Cache next 2 groups",
+                "快取後續 2 大集",
+            ),
+            ("跨组连播", "Autoplay across groups", "跨組連播"),
+            ("组末清已看", "Clear watched after group", "組末清已看"),
+            (
+                "请填 2 以上的整数",
+                "Enter an integer of 2 or more",
+                "請填 2 以上的整數",
+            ),
+            ("切换大集", "Switch group", "切換大集"),
+            (
+                "连续音画已就绪",
+                "Continuous video ready",
+                "連續音畫已就緒",
+            ),
+            ("正在拼接音画", "Joining video and audio", "正在拼接音畫"),
+            (
+                "已回退到分集播放",
+                "Fell back to episode playback",
+                "已回退到分集播放",
+            ),
+            (
+                "连续音画读取失败，已切回原集",
+                "Failed to read continuous video; switched back to the original episode",
+                "連續音畫讀取失敗，已切回原集",
+            ),
+            (
+                "分组设置保存失败",
+                "Failed to save grouping setting",
+                "分組設定儲存失敗",
+            ),
+            (
+                "没有可释放的原集缓存",
+                "No original-episode cache to release",
+                "沒有可釋放的原集快取",
+            ),
+            ("上次清理", "Last cleanup", "上次清理"),
+            (
+                "每部剧单独设置。组内连续播放，进度条按可播放的原集等分",
+                "Set separately for each series. Plays consecutively within a group; the progress bar is divided evenly across playable original episodes.",
+                "每部劇單獨設定。組內連續播放，進度條按可播放的原集等分",
+            ),
+            (
+                "优先预取本组剩余内容，再预取后两个大集。最多同时预取两集，会使用网络和磁盘空间",
+                "Prefetch the rest of this group first, then the next two groups. Prefetches up to two episodes at a time and uses network and disk space.",
+                "優先預取本組剩餘內容，再預取後兩個大集。最多同時預取兩集，會使用網路和磁碟空間",
+            ),
+            (
+                "组内连续播放，开启后自动进入下一大集",
+                "Plays consecutively within the group and automatically enters the next group when enabled",
+                "組內連續播放，開啟後自動進入下一大集",
+            ),
+            (
+                "按播放顺序为需要转换的分集预转码",
+                "Pre-transcode episodes that need conversion in playback order",
+                "依播放順序為需要轉換的分集預轉碼",
+            ),
+            (
+                "大集结束时删除本组已播完的原集文件和缓存，跳过的原集保留",
+                "Delete files and cache of finished original episodes in this group at group end; skipped original episodes are kept",
+                "大集結束時刪除本組已播完的原集檔案和快取，跳過的原集保留",
+            ),
+            (
+                "大集结束后，将永久删除本组已播完的原集下载文件、在线播放缓存和转码缓存。跳过的原集保留。",
+                "When the group ends, permanently delete downloaded files, online playback cache, and transcoding cache of finished original episodes in this group. Skipped original episodes are kept.",
+                "大集結束後，將永久刪除本組已播完的原集下載檔案、線上播放快取和轉碼快取。跳過的原集保留。",
+            ),
+        ];
+        for (key, en, tw) in entries {
+            assert_eq!(translate_dynamic("en-US", key), en, "en: {key}");
+            assert_eq!(translate_dynamic("zh-TW", key), tw, "zh-TW: {key}");
+        }
+        let templates = [
+            (
+                "第 2 大集 · 11-20 集",
+                "Group 2 · Episodes 11-20",
+                "第 2 大集 · 11-20 集",
+            ),
+            (
+                "第 2 / 5 大集 · 原第 12 集",
+                "Group 2 / 5 · Original episode 12",
+                "第 2 / 5 大集 · 原第 12 集",
+            ),
+            (
+                "第 2 大集 · 原第 12 集 · 50%",
+                "Group 2 · Original episode 12 · 50%",
+                "第 2 大集 · 原第 12 集 · 50%",
+            ),
+            (
+                "连续音画 · 1–10 集",
+                "Continuous video · Episodes 1–10",
+                "連續音畫 · 1–10 集",
+            ),
+            (
+                "在线预取 1/4 集",
+                "Online prefetch 1/4 episodes",
+                "線上預取 1/4 集",
+            ),
+            (
+                "后台转码中 2 集",
+                "Background transcoding 2 episodes",
+                "背景轉碼中 2 集",
+            ),
+            (
+                "另释放拼接临时文件 1.5 GB",
+                "Also freed 1.5 GB of temporary join files",
+                "另釋放拼接暫存檔案 1.5 GB",
+            ),
+            ("已释放 1.5 GB", "Freed 1.5 GB", "已釋放 1.5 GB"),
+            ("大集 2 · 原12", "Group 2 · Original 12", "大集 2 · 原12"),
+            (
+                "大集 2/5 · 原第 12 集",
+                "Group 2/5 · Original episode 12",
+                "大集 2/5 · 原第 12 集",
+            ),
+        ];
+        for (key, en, tw) in templates {
+            assert_eq!(translate_dynamic("en-US", key), en, "en: {key}");
+            assert_eq!(translate_dynamic("zh-TW", key), tw, "zh-TW: {key}");
+        }
+        assert_eq!(
+            translate_dynamic("en-US", "下载编码器设置无效，请选择自动、显卡加速或仅 CPU"),
+            "Invalid download encoder setting; choose Auto, a GPU encoder, or CPU only"
+        );
+        assert_eq!(translate_dynamic("zh-TW", "取消失败"), "取消失敗");
+    }
+
+    struct UniqueKeys;
+
+    impl<'de> serde::Deserialize<'de> for UniqueKeys {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct UniqueKeysVisitor;
+            impl<'de> serde::de::Visitor<'de> for UniqueKeysVisitor {
+                type Value = UniqueKeys;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    formatter.write_str("a JSON object without duplicate keys")
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut seen = std::collections::HashSet::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !seen.insert(key.clone()) {
+                            return Err(serde::de::Error::custom(format!("duplicate key: {key}")));
+                        }
+                        let _: String = map.next_value()?;
+                    }
+                    Ok(UniqueKeys)
+                }
+            }
+            deserializer.deserialize_map(UniqueKeysVisitor)
+        }
+    }
+
+    #[test]
+    fn i18n_assets_have_no_duplicate_keys_and_matching_key_sets() {
+        for (name, json) in [
+            ("en.json", EN_JSON),
+            ("zh-TW.json", ZH_TW_JSON),
+            ("templates.json", TEMPLATES_JSON),
+            ("templates.zh-TW.json", TEMPLATES_ZH_TW_JSON),
+        ] {
+            let mut de = serde_json::Deserializer::from_str(json);
+            <UniqueKeys as serde::Deserialize>::deserialize(&mut de)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+        let en: HashMap<String, String> = load_json_map(EN_JSON);
+        let tw: HashMap<String, String> = load_json_map(ZH_TW_JSON);
+        assert_eq!(en.len(), 2551);
+        assert_eq!(tw.len(), 2551);
+        for key in en.keys() {
+            assert!(tw.contains_key(key), "zh-TW missing key: {key}");
+        }
+        for key in tw.keys() {
+            assert!(en.contains_key(key), "en missing key: {key}");
+        }
+        let templates: HashMap<String, String> = load_json_map(TEMPLATES_JSON);
+        let templates_tw: HashMap<String, String> = load_json_map(TEMPLATES_ZH_TW_JSON);
+        assert_eq!(templates.len(), 292);
+        assert_eq!(templates_tw.len(), 292);
+        for key in templates.keys() {
+            assert!(
+                templates_tw.contains_key(key),
+                "zh-TW templates missing key: {key}"
+            );
+        }
+        // Template keys must not collide with SUPPLEMENTAL_I18N either.
+        let supplemental: HashMap<String, ()> = SUPPLEMENTAL_I18N
+            .iter()
+            .map(|(key, _, _)| (normalize_key(key), ()))
+            .collect();
+        for key in templates.keys() {
+            let normalized = normalize_key(key);
+            assert!(
+                !supplemental.contains_key(&normalized),
+                "template conflicts with supplemental: {key}"
+            );
+        }
     }
     #[test]
     fn supplemental_translation_table_is_complete_and_conflict_free() {

@@ -141,6 +141,11 @@ pub struct SettingsState {
     pub diag_error: String,
     pub stream_stats: Value,
     pub sqlite_status: Value,
+    // Download GPU encoder acceleration
+    pub hw_detecting: bool,
+    pub hw_detect_result: Option<Value>,
+    pub hw_detect_error: String,
+    pub last_gpu_encoder: String,
     // Announcements prefs
     pub ann_prefs: Value,
     pub ann_notice: String,
@@ -235,6 +240,10 @@ impl SettingsState {
             diag_error: String::new(),
             stream_stats: json!({}),
             sqlite_status: json!({}),
+            hw_detecting: false,
+            hw_detect_result: None,
+            hw_detect_error: String::new(),
+            last_gpu_encoder: "auto".into(),
             ann_prefs: json!({"normalEnabled": true, "emergencyEnabled": true}),
             ann_notice: String::new(),
             source_status: json!({}),
@@ -356,6 +365,15 @@ impl SettingsState {
         self.dirty = false;
         self.notice.clear();
         self.error.clear();
+        let encoder = crate::pages::library::normalize_download_encoder(
+            settings
+                .get("download_encoder")
+                .and_then(Value::as_str)
+                .unwrap_or("auto"),
+        );
+        if encoder != "cpu" {
+            self.last_gpu_encoder = encoder;
+        }
         self.proxy_status = backend.proxy_action("status", &json!({}));
         self.load_source_state(backend);
         self.load_diagnostics(backend);
@@ -408,6 +426,45 @@ fn set_int(draft: &mut Value, key: &str, value: i64) {
     if let Some(obj) = draft.as_object_mut() {
         obj.insert(key.to_string(), json!(value));
     }
+}
+
+const SETTINGS_GPU_CHOICES: [(&str, &str); 7] = [
+    ("auto", "自动（优先可用显卡，不可用时回退 CPU）"),
+    ("nvenc", "NVIDIA 显卡（NVENC）"),
+    ("amf", "AMD 显卡（AMF）"),
+    ("qsv", "Intel 显卡（QSV）"),
+    ("mf", "Windows 通用显卡（MediaFoundation）"),
+    ("videotoolbox", "Apple 芯片 / 显卡（VideoToolbox）"),
+    ("vaapi", "Linux 显卡（VAAPI）"),
+];
+
+fn settings_gpu_label(id: &str) -> &'static str {
+    SETTINGS_GPU_CHOICES
+        .iter()
+        .find(|(value, _)| *value == id)
+        .map(|(_, label)| *label)
+        .unwrap_or("自动（优先可用显卡，不可用时回退 CPU）")
+}
+
+fn settings_gpu_choices(platform: &str, current: &str) -> Vec<(&'static str, &'static str)> {
+    SETTINGS_GPU_CHOICES
+        .iter()
+        .filter(|(id, _)| crate::pages::library::gpu_encoder_visible(id, platform, current))
+        .copied()
+        .collect()
+}
+
+fn encoder_availability_suffix(detection: &Option<Value>, id: &str) -> String {
+    let Some(result) = detection else {
+        return String::new();
+    };
+    for encoder in jarr(result, "encoders") {
+        if jstr(&encoder, "id") == id {
+            let ok = jbool(&encoder, "h264", false) || jbool(&encoder, "hevc", false);
+            return translate(if ok { " · 可用" } else { " · 不可用" });
+        }
+    }
+    String::new()
 }
 
 fn capture_key_name(ctx: &Context) -> Option<String> {
@@ -718,6 +775,31 @@ impl HgGuiApp {
         let mut draft = self.settings.draft.clone();
         let mut select_folder = false;
         let mut transcode_change: Option<i64> = None;
+        let info_platform = jstr(&self.app_info, "platform");
+        let gui_platform = if info_platform.is_empty() {
+            crate::util::platform().to_string()
+        } else {
+            info_platform
+        };
+        let saved_encoder = crate::pages::library::normalize_download_encoder(
+            self.settings_value
+                .get("download_encoder")
+                .and_then(Value::as_str)
+                .unwrap_or("auto"),
+        );
+        if saved_encoder != "cpu" {
+            self.settings.last_gpu_encoder = saved_encoder.clone();
+        }
+        let last_gpu_encoder = self.settings.last_gpu_encoder.clone();
+        let saved_fast_conversion = jbool(&self.settings_value, "fast_conversion", false);
+        set_str(&mut draft, "download_encoder", &saved_encoder);
+        set_bool(&mut draft, "fast_conversion", saved_fast_conversion);
+        let hw_detecting = self.settings.hw_detecting;
+        let hw_detect_result = self.settings.hw_detect_result.clone();
+        let hw_detect_error = self.settings.hw_detect_error.clone();
+        let mut instant_encoder: Option<String> = None;
+        let mut instant_fast_conversion: Option<bool> = None;
+        let mut detect_clicked = false;
         inset_frame(p).show(ui, |ui| {
             caption(ui, p, "下载目录、并发、编码、兼容、口味过滤与系统行为。");
             ui.horizontal_wrapped(|ui| {
@@ -861,6 +943,131 @@ impl HgGuiApp {
                 .size(11.0)
                 .color(p.text_tertiary),
             );
+            if gui_platform != "android" {
+                ui.separator();
+                section_title(ui, p, "下载显卡加速（GPU 编码）");
+                let mut gpu_enabled = saved_encoder != "cpu";
+                if ui
+                    .checkbox(&mut gpu_enabled, translate("开启下载显卡加速"))
+                    .changed()
+                {
+                    let next = if gpu_enabled {
+                        if last_gpu_encoder != "cpu" && !last_gpu_encoder.is_empty() {
+                            last_gpu_encoder.clone()
+                        } else {
+                            "auto".to_string()
+                        }
+                    } else {
+                        "cpu".to_string()
+                    };
+                    instant_encoder = Some(next);
+                }
+                caption(
+                    ui,
+                    p,
+                    translate("勾选立即生效。开启后下载编码统一优先使用显卡硬件编码（支持 NVIDIA NVENC、AMD AMF、Apple VideoToolbox 等），不可用或出错时自动回退 CPU；关闭则仅使用 CPU 软件编码。"),
+                );
+                if saved_encoder != "cpu" {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(translate("下载显卡编码器"))
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        );
+                        let choices = settings_gpu_choices(&gui_platform, &saved_encoder);
+                        let selected_label = format!(
+                            "{}{}",
+                            translate(settings_gpu_label(&saved_encoder)),
+                            encoder_availability_suffix(&hw_detect_result, &saved_encoder)
+                        );
+                        egui::ComboBox::from_id_salt("settings-download-gpu-encoder")
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                for (id, label) in choices {
+                                    let option_text = format!(
+                                        "{}{}",
+                                        translate(label),
+                                        encoder_availability_suffix(&hw_detect_result, id)
+                                    );
+                                    if ui
+                                        .selectable_label(saved_encoder == id, option_text)
+                                        .clicked()
+                                        && saved_encoder != id
+                                    {
+                                        instant_encoder = Some(id.to_string());
+                                    }
+                                }
+                            });
+                        let detect_label = translate(if hw_detecting {
+                            "检测中…"
+                        } else {
+                            "检测显卡编码器"
+                        });
+                        if chip(ui, p, &detect_label, false).clicked() && !hw_detecting {
+                            detect_clicked = true;
+                        }
+                    });
+                }
+                caption(
+                    ui,
+                    p,
+                    translate("切换立即生效并同步到下载管理顶部开关。如有多张显卡或驱动异常，可手动指定具体显卡编码器，或直接关闭开关退回 CPU 软编。"),
+                );
+                if let Some(result) = &hw_detect_result {
+                    let available: Vec<String> = jarr(result, "encoders")
+                        .iter()
+                        .filter(|encoder| {
+                            jbool(encoder, "h264", false) || jbool(encoder, "hevc", false)
+                        })
+                        .map(|encoder| {
+                            let mut codecs: Vec<&str> = Vec::new();
+                            if jbool(encoder, "h264", false) {
+                                codecs.push("H.264");
+                            }
+                            if jbool(encoder, "hevc", false) {
+                                codecs.push("HEVC");
+                            }
+                            format!(
+                                "{}（{}）",
+                                translate(&jstr(encoder, "label")),
+                                codecs.join(" / ")
+                            )
+                        })
+                        .collect();
+                    if available.is_empty() {
+                        caption(
+                            ui,
+                            p,
+                            translate("未检测到可用显卡硬件编码器，下载转码将自动使用 CPU 软件编码。"),
+                        );
+                    } else {
+                        caption(
+                            ui,
+                            p,
+                            format!("{}{}", translate("本机可用显卡编码器："), available.join("、")),
+                        );
+                    }
+                }
+                if !hw_detect_error.is_empty() {
+                    ui.label(
+                        RichText::new(translate(&hw_detect_error))
+                            .size(11.0)
+                            .color(p.danger),
+                    );
+                }
+                let mut fast = saved_fast_conversion;
+                if ui
+                    .checkbox(&mut fast, translate("播放兼容与 ByteVC2 转换使用显卡加速"))
+                    .changed()
+                {
+                    instant_fast_conversion = Some(fast);
+                }
+                caption(
+                    ui,
+                    p,
+                    translate("勾选立即生效。开启后在线兼容转码与 ByteVC2 解码后转换优先使用显卡加速，不支持时自动提示并回退 CPU（老电脑建议关闭）。"),
+                );
+            }
             ui.horizontal_wrapped(|ui| {
                 let mut allow = bool_of(&draft, "download_allow_lower_quality", true);
                 if ui
@@ -875,10 +1082,6 @@ impl HgGuiApp {
                     .changed()
                 {
                     set_bool(&mut draft, "download_metadata", metadata);
-                }
-                let mut fast = bool_of(&draft, "fast_conversion", false);
-                if ui.checkbox(&mut fast, translate("显卡快速转码")).changed() {
-                    set_bool(&mut draft, "fast_conversion", fast);
                 }
                 let mut bg = bool_of(&draft, "background_compat_transcode", false);
                 if ui
@@ -1114,6 +1317,102 @@ impl HgGuiApp {
             if res.get("success") == Some(&Value::Bool(true)) {
                 set_str(&mut draft, "root", &jstr(&res, "path"));
                 self.settings.notice = translate("已选择下载目录");
+            }
+        }
+        if let Some(next) = instant_encoder {
+            let previous = crate::pages::library::normalize_download_encoder(
+                self.settings_value
+                    .get("download_encoder")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto"),
+            );
+            if next != "cpu" {
+                self.settings.last_gpu_encoder = next.clone();
+            }
+            match self
+                .backend
+                .save_settings(&json!({"download_encoder": next}))
+            {
+                Ok(saved) => {
+                    let saved_raw = jstr(&saved, "download_encoder");
+                    let saved_encoder = if saved_raw.is_empty() {
+                        next.clone()
+                    } else {
+                        crate::pages::library::normalize_download_encoder(&saved_raw)
+                    };
+                    if saved_encoder != "cpu" {
+                        self.settings.last_gpu_encoder = saved_encoder.clone();
+                    }
+                    set_str(&mut self.settings_value, "download_encoder", &saved_encoder);
+                    set_str(&mut self.settings.draft, "download_encoder", &saved_encoder);
+                    set_str(&mut draft, "download_encoder", &saved_encoder);
+                    self.settings.error.clear();
+                    let label = translate(settings_gpu_label(&saved_encoder));
+                    let toast_text = if next == "cpu" {
+                        translate("已关闭显卡加速：下载编码改用 CPU 软件编码")
+                    } else {
+                        translate(&format!("已开启显卡加速（{label}）：不支持时自动回退 CPU"))
+                    };
+                    self.toast(toast_text);
+                }
+                Err(err) => {
+                    set_str(&mut self.settings_value, "download_encoder", &previous);
+                    set_str(&mut self.settings.draft, "download_encoder", &previous);
+                    set_str(&mut draft, "download_encoder", &previous);
+                    let message = if err.is_empty() {
+                        translate("编码器设置保存失败")
+                    } else {
+                        translate(&err)
+                    };
+                    self.settings.error = message;
+                    self.toast(translate("编码器设置保存失败"));
+                }
+            }
+        }
+        if let Some(next) = instant_fast_conversion {
+            let previous = jbool(&self.settings_value, "fast_conversion", false);
+            match self
+                .backend
+                .save_settings(&json!({"fast_conversion": next}))
+            {
+                Ok(saved) => {
+                    let saved_fast = jbool(&saved, "fast_conversion", next);
+                    set_bool(&mut self.settings_value, "fast_conversion", saved_fast);
+                    set_bool(&mut self.settings.draft, "fast_conversion", saved_fast);
+                    set_bool(&mut draft, "fast_conversion", saved_fast);
+                    self.settings.error.clear();
+                    self.toast(translate("已保存"));
+                }
+                Err(err) => {
+                    set_bool(&mut self.settings_value, "fast_conversion", previous);
+                    set_bool(&mut self.settings.draft, "fast_conversion", previous);
+                    set_bool(&mut draft, "fast_conversion", previous);
+                    let message = if err.is_empty() {
+                        translate("设置保存失败")
+                    } else {
+                        translate(&format!("保存失败：{err}"))
+                    };
+                    self.settings.error = message;
+                    self.toast(translate(&format!("保存失败：{err}")));
+                }
+            }
+        }
+        if detect_clicked && !self.settings.hw_detecting {
+            self.settings.hw_detecting = true;
+            self.settings.hw_detect_error.clear();
+            let result = self
+                .backend
+                .diagnostics_action("detect_hardware_encoders", &json!({"force": true}));
+            self.settings.hw_detecting = false;
+            if result.get("success") == Some(&Value::Bool(true)) {
+                self.settings.hw_detect_result = Some(result);
+            } else {
+                let raw = jstr(&result, "error");
+                self.settings.hw_detect_error = if raw.trim().is_empty() {
+                    translate("硬件编码器检测失败")
+                } else {
+                    translate(&raw)
+                };
             }
         }
         if draft != self.settings.draft {

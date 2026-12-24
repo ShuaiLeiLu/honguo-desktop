@@ -47,7 +47,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1480.0, 760.0])
-            .with_min_inner_size([360.0, 560.0])
+            .with_min_inner_size([340.0, 440.0])
             .with_title(app_title.clone())
             .with_app_id("hongguo-drama-rust"),
         ..Default::default()

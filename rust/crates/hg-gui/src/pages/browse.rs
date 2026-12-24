@@ -9,16 +9,12 @@ use crate::models::{
 };
 use crate::pages::translate;
 use crate::pages::{
-    badge, caption, card_frame, chip, danger_button, muted, page_header, poster_card,
-    primary_button, progress_bar, section_title, text_field,
+    badge, caption, card_frame, chip, danger_button, muted, poster_card, primary_button,
+    section_title, text_field,
 };
 use crate::theme::Palette;
-use crate::util::{
-    as_i64_value, format_date_ms, jarr, jbool, ji64, jstr, jstr_at, jstr_list, now_ms,
-    truncate_chars,
-};
+use crate::util::{format_date_ms, jarr, jbool, ji64, jstr, jstr_list, now_ms, truncate_chars};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::time::Instant;
 
 fn format_immersive_count(value: i64) -> String {
@@ -215,6 +211,7 @@ pub struct ImmersiveState {
     pub last_nav_at: i64,
     pub wheel_lock: bool,
     pub pointer_origin: Option<f32>,
+    pub stealth: bool,
     pub download_quality: String,
     pub paused: bool,
     pub position: f32,
@@ -248,6 +245,7 @@ impl std::fmt::Debug for ImmersiveState {
             .field("prepare_label", &self.prepare_label)
             .field("prepare_progress", &self.prepare_progress)
             .field("media_error", &self.media_error)
+            .field("stealth", &self.stealth)
             .finish_non_exhaustive()
     }
 }
@@ -285,6 +283,7 @@ impl Default for ImmersiveState {
             last_nav_at: 0,
             wheel_lock: false,
             pointer_origin: None,
+            stealth: false,
             download_quality: "auto".into(),
             paused: false,
             position: 0.0,
@@ -2271,6 +2270,7 @@ impl HgGuiApp {
         let mut search_enter = false;
         let mut download_current = false;
         let mut toggle_pause = false;
+        let mut toggle_stealth = false;
 
         crate::pages::page_header(
             ui,
@@ -2415,6 +2415,10 @@ impl HgGuiApp {
         let heat = jstr(&item, "heat");
         let locked = self.immersive.locked;
         let stage = self.immersive.stage;
+        let mut stealth = self.immersive.stealth;
+        if self.desktop_state_cache.is_object() {
+            stealth = jbool(&self.desktop_state_cache, "stealthMode", stealth);
+        }
         if self.immersive_sync_playback(ctx, &sid) {
             step_delta = Some(1);
         }
@@ -2808,6 +2812,14 @@ impl HgGuiApp {
                 if chip(ui, p, "▤ 详情", false).clicked() {
                     open_detail = Some((sid.clone(), title.clone()));
                 }
+                if chip(ui, p, &translate("小窗模式"), stealth)
+                    .on_hover_text(translate(
+                        "小窗置顶播放并在支持的系统上跨虚拟桌面可见；鼠标移开时暂停隐藏，移回继续；Esc 退出",
+                    ))
+                    .clicked()
+                {
+                    toggle_stealth = true;
+                }
                 if chip(ui, p, if locked { "解锁" } else { "锁定" }, locked).clicked() {
                     toggle_lock = true;
                 }
@@ -2827,6 +2839,35 @@ impl HgGuiApp {
             send_comment = self.render_immersive_drawer(ctx, p, &item, &sid, &title, total);
         }
 
+        if toggle_stealth {
+            let next = !stealth;
+            let res = self
+                .backend
+                .desktop_action("stealth_mode", &json!({"enabled": next}));
+            if res.get("success") == Some(&Value::Bool(true)) {
+                let enabled = jbool(&res, "stealthMode", next);
+                self.immersive.stealth = enabled;
+                if let Some(obj) = self.desktop_state_cache.as_object_mut() {
+                    obj.insert("stealthMode".into(), json!(enabled));
+                }
+                let message = if enabled {
+                    translate("已开启小窗模式")
+                } else {
+                    translate("已退出小窗模式")
+                };
+                self.immersive.gesture_notice = message.clone();
+                self.toast(message);
+            } else {
+                let err = jstr(&res, "error");
+                let message = if err.is_empty() {
+                    translate("小窗模式切换失败")
+                } else {
+                    translate(&err)
+                };
+                self.immersive.gesture_notice = message.clone();
+                self.toast(message);
+            }
+        }
         if toggle_pause {
             self.immersive.paused = !self.immersive.paused;
             if !self.immersive.paused

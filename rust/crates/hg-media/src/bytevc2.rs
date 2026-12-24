@@ -1,8 +1,38 @@
 //! ByteVC2 conversion validation, command-line construction and progress helpers
 //! compatible with `src/native/bytevc2.js`.
 
-use crate::hardware::{hardware_encoder_args, parse_progress_seconds};
+use crate::hardware::{hardware_encoder_args, hardware_encoder_input_args, parse_progress_seconds};
 use regex::Regex;
+
+pub const BYTEVC2_EXCLUSIVE_KEY: &str = "bytevc2";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bytevc2EncoderPreference {
+    pub force_cpu: bool,
+    pub use_hardware_probe: bool,
+    pub preferred_encoders: Vec<String>,
+}
+
+/// Mirrors the download encoder handling in `convertBytevc2`.
+pub fn bytevc2_encoder_preference(
+    fast_conversion: bool,
+    download_encoder: Option<&str>,
+) -> Bytevc2EncoderPreference {
+    let normalized = download_encoder
+        .map(|value| value.trim().to_lowercase())
+        .filter(|value| !value.is_empty());
+    let force_cpu = normalized.as_deref() == Some("cpu");
+    let preferred_encoders = normalized
+        .as_deref()
+        .filter(|value| *value != "auto" && *value != "cpu")
+        .map(|value| vec![format!("h264_{value}")])
+        .unwrap_or_default();
+    Bytevc2EncoderPreference {
+        force_cpu,
+        use_hardware_probe: !force_cpu && fast_conversion,
+        preferred_encoders,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Bytevc2Error {
@@ -49,7 +79,8 @@ pub fn validate_convert_args(
     let output = output.unwrap_or("");
     if !duration.is_finite()
         || duration <= 0.0
-        || !(max_bytes > 0.0)
+        || max_bytes <= 0.0
+        || max_bytes.is_nan()
         || input.is_empty()
         || output.is_empty()
         || input == output
@@ -68,6 +99,37 @@ pub fn conversion_args(
     max_bytes: Option<f64>,
     decoder_threads: usize,
 ) -> Result<Vec<String>, String> {
+    conversion_args_with_encoder(
+        executable_encoder,
+        input,
+        output,
+        content_key,
+        fast_conversion,
+        max_bytes,
+        decoder_threads,
+        None,
+    )
+}
+
+/// Builder supporting the optional `download_encoder` preference. `cpu`
+/// forces software libx264; hardware encoders receive VAAPI input arguments.
+#[allow(clippy::too_many_arguments)]
+pub fn conversion_args_with_encoder(
+    executable_encoder: Option<&str>,
+    input: &str,
+    output: &str,
+    content_key: Option<&str>,
+    fast_conversion: bool,
+    max_bytes: Option<f64>,
+    decoder_threads: usize,
+    download_encoder: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let preference = bytevc2_encoder_preference(fast_conversion, download_encoder);
+    let encoder: Option<&str> = if preference.force_cpu {
+        Some("libx264")
+    } else {
+        executable_encoder
+    };
     let mut args = vec![
         "-y".into(),
         "-hide_banner".into(),
@@ -81,6 +143,9 @@ pub fn conversion_args(
         "-threads:v".into(),
         decoder_threads.to_string(),
     ];
+    if let Some(encoder) = encoder {
+        args.extend(hardware_encoder_input_args(encoder));
+    }
     let input_args: Vec<String> = match content_key {
         Some(key) => vec![
             "-decryption_key".into(),
@@ -92,9 +157,8 @@ pub fn conversion_args(
     };
     args.extend(input_args);
     args.extend(["-map".into(), "0:v:0".into(), "-map".into(), "0:a?".into()]);
-    let video_args = match executable_encoder {
+    let video_args = match encoder {
         Some(encoder) if encoder != "libx264" => hardware_encoder_args(encoder)?,
-        Some(encoder) if encoder == "h264_videotoolbox" => hardware_encoder_args(encoder)?,
         _ => vec![
             "-c:v".into(),
             "libx264".into(),
@@ -134,13 +198,43 @@ pub fn remaining_hardware_encoders(
     arch: &str,
     hardware_available: bool,
 ) -> (Vec<&'static str>, Option<&'static str>) {
-    let hardware_encoder = if fast_conversion {
+    remaining_hardware_encoders_with_preference(
+        fast_conversion,
+        platform,
+        arch,
+        hardware_available,
+        None,
+    )
+}
+
+pub fn remaining_hardware_encoders_with_preference(
+    fast_conversion: bool,
+    platform: &str,
+    arch: &str,
+    hardware_available: bool,
+    download_encoder: Option<&str>,
+) -> (Vec<&'static str>, Option<&'static str>) {
+    let preference = bytevc2_encoder_preference(fast_conversion, download_encoder);
+    if preference.force_cpu {
+        return (vec!["libx264"], None);
+    }
+    let preferred = preference
+        .preferred_encoders
+        .first()
+        .map(|name| name.as_str());
+    let preferred_static: Option<&'static str> = preferred.and_then(|name| {
+        crate::hardware::platform_h264_candidates(platform)
+            .iter()
+            .copied()
+            .find(|allowed| *allowed == name)
+    });
+    let hardware_encoder: Option<&'static str> = if preference.use_hardware_probe {
         if hardware_available {
-            if platform == "darwin" {
+            if preferred.is_some() {
+                preferred_static
+            } else if platform == "darwin" {
                 Some("h264_videotoolbox")
-            } else if platform == "win32" {
-                Some("h264_nvenc")
-            } else if platform == "linux" {
+            } else if matches!(platform, "win32" | "windows" | "linux") {
                 Some("h264_nvenc")
             } else {
                 None
@@ -148,12 +242,14 @@ pub fn remaining_hardware_encoders(
         } else {
             None
         }
+    } else if preferred.is_some() {
+        None
     } else if platform == "darwin" && arch == "arm64" {
         Some("h264_videotoolbox")
     } else {
         None
     };
-    let fallback_reason = if fast_conversion && hardware_encoder.is_none() {
+    let fallback_reason = if preference.use_hardware_probe && hardware_encoder.is_none() {
         Some("unavailable")
     } else {
         None
@@ -226,7 +322,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(args.iter().filter(|a| *a == "-decryption_key").count(), 1);
-        assert!(args.contains(&"out.mp4".into()) == false);
+        assert!(!args.contains(&"out.mp4".into()));
         assert_eq!(args.iter().filter(|a| *a == "libx264").count(), 1);
         assert!(args.windows(2).any(|w| w == ["-fs", "1000"]));
         let hw = conversion_args(
@@ -247,6 +343,54 @@ mod tests {
         let (encoders, reason) = remaining_hardware_encoders(true, "linux", "x64", false);
         assert_eq!(encoders, vec!["libx264"]);
         assert_eq!(reason, Some("unavailable"));
+        // download_encoder preference builders: cpu forces software, vaapi adds input args.
+        assert_eq!(
+            bytevc2_encoder_preference(true, Some("cpu")),
+            Bytevc2EncoderPreference {
+                force_cpu: true,
+                use_hardware_probe: false,
+                preferred_encoders: Vec::new(),
+            }
+        );
+        assert_eq!(
+            bytevc2_encoder_preference(true, Some("nvenc")).preferred_encoders,
+            vec!["h264_nvenc".to_string()]
+        );
+        let cpu_args = conversion_args_with_encoder(
+            Some("h264_nvenc"),
+            "/in.mp4",
+            "/out.mp4",
+            None,
+            true,
+            None,
+            4,
+            Some("cpu"),
+        )
+        .unwrap();
+        assert!(!cpu_args.contains(&"h264_nvenc".into()));
+        assert!(cpu_args.windows(2).any(|w| w == ["-threads:v", "4"]));
+        let vaapi_args = conversion_args_with_encoder(
+            Some("h264_vaapi"),
+            "/in.mp4",
+            "/out.mp4",
+            None,
+            true,
+            None,
+            4,
+            Some("vaapi"),
+        )
+        .unwrap();
+        let device = vaapi_args
+            .iter()
+            .position(|a| a == "-vaapi_device")
+            .unwrap();
+        let input = vaapi_args.iter().position(|a| a == "-i").unwrap();
+        assert!(device < input);
+        assert_eq!(vaapi_args[device + 1], "/dev/dri/renderD128");
+        let (encoders, reason) =
+            remaining_hardware_encoders_with_preference(true, "linux", "x64", true, Some("cpu"));
+        assert_eq!(encoders, vec!["libx264"]);
+        assert!(reason.is_none());
     }
 
     #[test]

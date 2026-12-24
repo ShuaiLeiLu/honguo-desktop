@@ -7,7 +7,7 @@ use super::{
     IMMERSIVE_HIDDEN_KEY, IMMERSIVE_LOCK_KEY, ONLINE_QUALITY_KEY, POSTER_SIZE_KEY,
     REDUCED_MOTION_KEY, SIDEBAR_COLLAPSED_KEY, THEME_KEY,
 };
-use crate::live_runtime::LiveRuntime;
+use crate::live_runtime::{arg_first_str, LiveRuntime};
 use crate::util::{
     as_i64_value, data_dir, ensure_runtime_data_dir, home_dir, jarr, jbool, ji64, jstr, jstr_at,
     jstr_list, now_ms, platform, truncate_chars,
@@ -28,6 +28,7 @@ use hg_desktop::update::{
     UpdateService, UpdateServiceOptions, WinPortableUpdater, WinPortableUpdaterOptions,
 };
 use hg_desktop::web_login::{WebLoginEvent, WebLoginSession};
+use hg_media::hardware::{detect_hardware_encoders, HardwareEncoderDetection};
 use hg_media::source_service::{EpisodeListOptions, PlayUrlOptions, SourceService};
 use hg_net::http::{HttpRequest, ProxyMode};
 use hg_sources::transport::{GuardedTransport, HttpTransport};
@@ -385,6 +386,7 @@ pub struct LiveBackend {
     passthrough_error: Mutex<String>,
     web_login: WebLoginSession,
     power: hg_desktop::power::PowerController,
+    hardware_detect_cache: Mutex<HashMap<String, HardwareEncoderDetection>>,
 }
 
 fn web_login_poll_result<F>(event: Option<WebLoginEvent>, is_open: bool, complete: F) -> Value
@@ -419,6 +421,29 @@ where
             "open": is_open,
         }),
     }
+}
+
+fn hardware_detection_json(detection: &HardwareEncoderDetection, cached: bool) -> Value {
+    json!({
+        "success": true,
+        "platform": detection.platform,
+        "ffmpegAvailable": detection.ffmpeg_available,
+        "compiled": serde_json::to_value(&detection.compiled).unwrap_or_else(|_| json!({"h264": [], "hevc": []})),
+        "available": serde_json::to_value(&detection.available).unwrap_or_else(|_| json!({"h264": [], "hevc": []})),
+        "hasLibx264": detection.has_libx264,
+        "hasLibx265": detection.has_libx265,
+        "recommendedH264": detection.recommended_h264,
+        "recommendedHevc": detection.recommended_hevc,
+        "encoders": detection.encoders.iter().map(|encoder| json!({
+            "id": encoder.id,
+            "label": encoder.label,
+            "compiledH264": encoder.compiled_h264,
+            "compiledHevc": encoder.compiled_hevc,
+            "h264": encoder.h264,
+            "hevc": encoder.hevc,
+        })).collect::<Vec<_>>(),
+        "cached": cached,
+    })
 }
 
 fn default_desktop_state() -> Value {
@@ -470,7 +495,7 @@ impl LiveBackend {
         );
         let rt_ann = Arc::clone(&runtime);
         let announcement = SharedAnnouncementService::new(
-            "10.1.0",
+            "10.2.4",
             Arc::new(NetAnnouncementTransport {
                 proxy: ProxyMode::System,
             }),
@@ -512,14 +537,14 @@ impl LiveBackend {
             Arc::new(ReqwestUpdateHttpClient::new(ProxyMode::System));
         let update_backend = Arc::new(LiveUpdateBackend {
             http: http.clone(),
-            current_version: "10.1.0".into(),
+            current_version: "10.2.4".into(),
             temp_dir: dir.join("updates"),
             latest_release: Mutex::new(None),
         });
         let rt_is_enabled = Arc::clone(&runtime);
         let update_service = UpdateService::new(UpdateServiceOptions {
             http: http.clone(),
-            current_version: "10.1.0".into(),
+            current_version: "10.2.4".into(),
             is_preview: false,
             is_packaged: true,
             platform: platform().to_string(),
@@ -573,7 +598,7 @@ impl LiveBackend {
         };
         let update_installer = UpdateInstaller::new(UpdateInstallerOptions {
             backend: update_backend.clone(),
-            current_version: "10.1.0".into(),
+            current_version: "10.2.4".into(),
             is_enabled: Box::new(move || {
                 jbool(
                     &rt_inst_enabled.snapshot_settings_for_closure(),
@@ -621,6 +646,7 @@ impl LiveBackend {
             passthrough_error: Mutex::new(String::new()),
             web_login: WebLoginSession::new(),
             power: hg_desktop::power::PowerController::with_system(),
+            hardware_detect_cache: Mutex::new(HashMap::new()),
         };
         backend.restore_boss_shortcut();
         backend.restore_passthrough_shortcut();
@@ -891,6 +917,7 @@ impl LiveBackend {
             let mut state = self.runtime.inner.lock().unwrap_or_else(|p| p.into_inner());
             state.settings = next.clone();
         }
+        self.runtime.sync_queue_settings(&next);
         self.runtime.persist_settings(&next);
         sync_max_concurrent_transcodes(&next);
         self.runtime.log("settings.save".into());
@@ -1308,7 +1335,7 @@ impl Default for LiveBackend {
 impl Backend for LiveBackend {
     fn app_info(&self) -> Value {
         json!({
-            "version": "10.1.0",
+            "version": "10.2.4",
             "appName": "红果短剧",
             "brand": "红果短剧",
             "preview": false,
@@ -1358,6 +1385,7 @@ impl Backend for LiveBackend {
             let mut state = self.runtime.inner.lock().unwrap_or_else(|p| p.into_inner());
             state.settings = next.clone();
         }
+        self.runtime.sync_queue_settings(&next);
         self.runtime.persist_settings(&next);
         sync_max_concurrent_transcodes(&next);
         self.runtime.log("settings.save".into());
@@ -1965,6 +1993,12 @@ impl Backend for LiveBackend {
 
     fn download_action(&mut self, op: &str, args: &Value) -> Value {
         self.runtime.log(format!("download.{op}"));
+        if op == "open_export_folder" {
+            let dir_path = arg_first_str(args, "dirPath", "dir_path");
+            return self
+                .runtime
+                .open_export_folder_with_shell(&dir_path, &self.shell);
+        }
         self.runtime.download_action(op, args)
     }
 
@@ -2371,7 +2405,7 @@ impl Backend for LiveBackend {
                     && (!jbool(&installer, "downloaded", false) || !version_matches);
                 json!({
                     "success": true,
-                    "currentVersion": "10.1.0",
+                    "currentVersion": "10.2.4",
                     "downloadPageUrl": hg_core::update::DOWNLOAD_PAGE_URL,
                     "hasUpdate": has_update,
                     "version": release.as_ref().map(|r| r.version.clone()).unwrap_or_default(),
@@ -2682,6 +2716,22 @@ impl Backend for LiveBackend {
                     "totalProfiles": hg_sources::app_runtime::DEVICE_PROFILES.len(),
                     "rotations": rotations,
                 })
+            }
+            "detect_hardware_encoders" => {
+                let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let ffmpeg = crate::live_runtime::ffmpeg_tool("ffmpeg");
+                if !force {
+                    if let Ok(cache) = self.hardware_detect_cache.lock() {
+                        if let Some(detection) = cache.get(&ffmpeg) {
+                            return hardware_detection_json(detection, true);
+                        }
+                    }
+                }
+                let detection = detect_hardware_encoders(Some(&ffmpeg), platform());
+                if let Ok(mut cache) = self.hardware_detect_cache.lock() {
+                    cache.insert(ffmpeg, detection.clone());
+                }
+                hardware_detection_json(&detection, false)
             }
             "hevc_get" => {
                 let cache = self
@@ -3484,6 +3534,16 @@ impl Backend for LiveBackend {
                 self.casting.close();
                 json!({"success": true})
             }
+            "prepare_group_movie" => {
+                let result = self.runtime.prepare_group_movie(args);
+                drop(state);
+                result
+            }
+            "release_group_movie" => {
+                let id = arg_first_str(args, "id", "requestId");
+                drop(state);
+                self.runtime.release_group_movie(&id)
+            }
             _ => json!({"success": false, "error": format!("未知桌面操作：{op}")}),
         }
     }
@@ -3501,6 +3561,8 @@ impl Drop for LiveBackend {
     fn drop(&mut self) {
         let _ = self.power.set_keep_awake(false);
         self.web_login.close();
+        self.runtime.cancel_active_text_exports();
+        let _ = self.runtime.clear_group_movies();
         let registered = self
             .boss_registered
             .lock()
@@ -3583,7 +3645,7 @@ impl LiveBackend {
             let rt_enabled = Arc::clone(&self.runtime);
             let updater = WinPortableUpdater::new(WinPortableUpdaterOptions {
                 http: Arc::new(ReqwestUpdateHttpClient::new(ProxyMode::System)),
-                current_version: "10.1.0".into(),
+                current_version: "10.2.4".into(),
                 is_enabled: Box::new(move || {
                     jbool(
                         &rt_enabled.snapshot_settings_for_closure(),
@@ -3709,7 +3771,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut backend = LiveBackend::with_data_dir(dir.clone());
         let info = backend.app_info();
-        assert_eq!(jstr(&info, "version"), "10.1.0");
+        assert_eq!(jstr(&info, "version"), "10.2.4");
 
         let saved = backend
             .save_settings(&json!({"download_quality": "1080p", "tray_enabled": true}))
@@ -3953,9 +4015,9 @@ mod tests {
         let dir = temp_backend_dir("version-settings");
         let mut backend = LiveBackend::with_data_dir(dir.clone());
 
-        assert_eq!(jstr(&backend.app_info(), "version"), "10.1.0");
+        assert_eq!(jstr(&backend.app_info(), "version"), "10.2.4");
         let status = backend.update_action("status", &json!({}));
-        assert_eq!(status["currentVersion"], "10.1.0");
+        assert_eq!(status["currentVersion"], "10.2.4");
         assert_eq!(
             status["downloadPageUrl"],
             hg_core::update::DOWNLOAD_PAGE_URL
@@ -3973,7 +4035,7 @@ mod tests {
         let captured = Arc::clone(&opened);
         backend.update_service = UpdateService::new(UpdateServiceOptions {
             http: Arc::new(ReqwestUpdateHttpClient::new(ProxyMode::System)),
-            current_version: "10.1.0".into(),
+            current_version: "10.2.4".into(),
             is_preview: false,
             is_packaged: true,
             platform: platform().to_string(),
@@ -4157,6 +4219,534 @@ mod tests {
         assert_eq!(playback["rejected"], Value::Null);
         let status = backend.diagnostics_action("status", &json!({}));
         assert_eq!(status["fingerprint"]["rotations"], 26);
+
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct RecordingShell {
+        opened: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl hg_desktop::shell::ShellBackend for RecordingShell {
+        fn choose_directory(&self, _title: Option<&str>) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn show_item_in_folder(&self, _path: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn open_path(&self, path: &str) -> Result<(), String> {
+            self.opened
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(path.to_string());
+            Ok(())
+        }
+        fn open_external(&self, _url: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn copy_text(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn wait_until(timeout_ms: i64, mut check: impl FnMut() -> bool) -> bool {
+        let deadline = now_ms() + timeout_ms;
+        while now_ms() < deadline {
+            if check() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        check()
+    }
+
+    #[test]
+    fn live_backend_download_encoder_setting_and_max_post_processing() {
+        let _guard = backend_test_guard();
+        let dir = temp_backend_dir("encoder-setting");
+        let root = dir.join("downloads");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut backend = LiveBackend::with_data_dir(dir.clone());
+
+        assert_eq!(jstr(&backend.settings(), "download_encoder"), "auto");
+        let saved = backend
+            .save_settings(&json!({
+                "root": root.display().to_string(),
+                "download_encoder": " NVENC ",
+                "max_concurrent_transcode": 4,
+            }))
+            .unwrap();
+        assert_eq!(saved["download_encoder"], "nvenc");
+        assert_eq!(saved["max_concurrent_transcode"], 4);
+        let queue = backend.download_action("queue_status", &json!({}));
+        assert_eq!(queue["downloadEncoder"], "nvenc");
+        assert_eq!(queue["maxConcurrentTranscode"], 4);
+        assert_eq!(
+            queue["maxPostProcessing"],
+            hg_download::queue::max_post_processing_tasks(4)
+        );
+        assert_eq!(queue["maxPostProcessing"], 5);
+
+        let invalid = backend
+            .save_settings(&json!({"download_encoder": "gpu"}))
+            .unwrap_err();
+        assert_eq!(invalid, "下载编码器设置无效，请选择自动、显卡加速或仅 CPU");
+        assert_eq!(backend.settings()["download_encoder"], "nvenc");
+        let queue_after = backend.download_action("queue_status", &json!({}));
+        assert_eq!(queue_after["downloadEncoder"], "nvenc");
+
+        let reset = backend
+            .save_settings(&json!({"download_encoder": "cpu"}))
+            .unwrap();
+        assert_eq!(reset["download_encoder"], "cpu");
+
+        drop(backend);
+        let mut reloaded = LiveBackend::with_data_dir(dir.clone());
+        assert_eq!(reloaded.settings()["download_encoder"], "cpu");
+        assert_eq!(
+            reloaded.download_action("queue_status", &json!({}))["downloadEncoder"],
+            "cpu"
+        );
+        drop(reloaded);
+        hg_media::transcode::set_max_concurrent_transcodes(1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_backend_detect_hardware_encoders_caches_and_honors_force() {
+        let _guard = backend_test_guard();
+        let dir = temp_backend_dir("hardware-detect");
+        let mut backend = LiveBackend::with_data_dir(dir.clone());
+
+        let first = backend.diagnostics_action("detect_hardware_encoders", &json!({}));
+        assert_eq!(first["success"], true, "{first}");
+        assert_eq!(first["cached"], false);
+        assert_eq!(first["platform"], platform());
+        assert!(first["ffmpegAvailable"].is_boolean());
+        assert!(first["compiled"]["h264"].is_array());
+        assert!(first["available"]["hevc"].is_array());
+        assert!(first["encoders"].is_array());
+        assert!(first["hasLibx264"].is_boolean());
+        assert!(first["hasLibx265"].is_boolean());
+        if let Some(encoders) = first["encoders"].as_array() {
+            for encoder in encoders {
+                assert!(encoder.get("id").is_some());
+                assert!(encoder.get("label").is_some());
+                assert!(encoder.get("compiledH264").is_some());
+                assert!(encoder.get("compiledHevc").is_some());
+                assert!(encoder.get("h264").is_some());
+                assert!(encoder.get("hevc").is_some());
+            }
+        }
+        let cached = backend.diagnostics_action("detect_hardware_encoders", &json!({}));
+        assert_eq!(cached["success"], true);
+        assert_eq!(cached["cached"], true);
+        assert_eq!(cached["platform"], first["platform"]);
+        let forced =
+            backend.diagnostics_action("detect_hardware_encoders", &json!({"force": true}));
+        assert_eq!(forced["success"], true);
+        assert_eq!(forced["cached"], false);
+
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_backend_text_export_lifecycle_and_open_folder() {
+        let _guard = backend_test_guard();
+        let dir = temp_backend_dir("text-export");
+        let root = dir.join("downloads");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut backend = LiveBackend::with_data_dir(dir.clone());
+        backend
+            .save_settings(&json!({"root": root.display().to_string()}))
+            .unwrap();
+
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let started = Arc::new(AtomicBool::new(false));
+        let gate_for_fetch = Arc::clone(&gate);
+        let started_for_fetch = Arc::clone(&started);
+        {
+            let mut state = backend
+                .runtime
+                .inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            state.text_export_fetchers = crate::live_runtime::TextExportFetchers {
+                danmaku: Arc::new(move |_, _, _| {
+                    started_for_fetch.store(true, Ordering::SeqCst);
+                    let mut released = gate_for_fetch.0.lock().unwrap_or_else(|p| p.into_inner());
+                    while !*released {
+                        released = gate_for_fetch
+                            .1
+                            .wait(released)
+                            .unwrap_or_else(|p| p.into_inner());
+                    }
+                    json!({
+                        "success": true,
+                        "source": "official",
+                        "items": [{"time": 1.0, "text": "测试", "color": "#FFFFFF", "mode": "scroll"}],
+                        "total": 1,
+                        "truncated": false,
+                        "partial": false,
+                        "error": "",
+                        "notice": ""
+                    })
+                }),
+                comments: Arc::new(|_, _| Value::Null),
+                details: Arc::new(|_, _| Value::Null),
+            };
+        }
+        let sid = "7503745441910017049";
+        let vid = "7503780574541122622";
+        let started_export = backend.download_action(
+            "export_danmaku_only",
+            &json!({
+                "seriesId": sid,
+                "seriesTitle": "测试剧",
+                "episodes": [{"vid": vid, "vid_index": 1, "title": "第一集"}],
+                "requestId": "req-live-export-1",
+            }),
+        );
+        assert_eq!(started_export["success"], true, "{started_export}");
+        assert_eq!(started_export["exportRequested"], true);
+        assert_eq!(started_export["requestId"], "req-live-export-1");
+        assert_eq!(started_export["count"], 1);
+        assert!(wait_until(5000, || started.load(Ordering::SeqCst)));
+
+        let status = backend.download_action(
+            "text_export_status",
+            &json!({"requestId": "req-live-export-1"}),
+        );
+        assert_eq!(status["success"], true, "{status}");
+        assert_eq!(status["active"], true);
+        assert_eq!(status["status"], "running");
+        assert_eq!(status["total"], 1);
+        let directory = jstr(&status, "directory");
+        assert!(!directory.is_empty());
+        assert!(Path::new(&directory).is_dir());
+
+        let paused = backend.download_action(
+            "pause_text_export",
+            &json!({"requestId": "req-live-export-1"}),
+        );
+        assert_eq!(paused["success"], true, "{paused}");
+        assert_eq!(paused["paused"], true);
+        let status = backend.download_action(
+            "text_export_status",
+            &json!({"requestId": "req-live-export-1"}),
+        );
+        assert_eq!(status["status"], "paused");
+        assert_eq!(status["paused"], true);
+        assert_eq!(status["active"], true);
+
+        let resumed = backend.download_action(
+            "resume_text_export",
+            &json!({"requestId": "req-live-export-1"}),
+        );
+        assert_eq!(resumed["success"], true, "{resumed}");
+        assert_eq!(resumed["paused"], false);
+        let status = backend.download_action(
+            "text_export_status",
+            &json!({"requestId": "req-live-export-1"}),
+        );
+        assert_eq!(status["status"], "running");
+        assert_eq!(status["paused"], false);
+
+        let cancelled = backend.download_action(
+            "cancel_text_export",
+            &json!({"requestId": "req-live-export-1"}),
+        );
+        assert_eq!(cancelled["success"], true, "{cancelled}");
+        assert_eq!(cancelled["cancelled"], true);
+        {
+            let mut released = gate.0.lock().unwrap_or_else(|p| p.into_inner());
+            *released = true;
+            gate.1.notify_all();
+        }
+        assert!(wait_until(5000, || {
+            let value = backend.download_action(
+                "text_export_status",
+                &json!({"requestId": "req-live-export-1"}),
+            );
+            value["active"] == json!(false) && value["status"] == json!("cancelled")
+        }));
+        let status = backend.download_action(
+            "text_export_status",
+            &json!({"requestId": "req-live-export-1"}),
+        );
+        assert_eq!(status["cancelled"], true);
+        assert_eq!(status["active"], false);
+        assert_eq!(
+            backend.download_action(
+                "pause_text_export",
+                &json!({"requestId": "req-live-export-1"})
+            )["error"],
+            "当前没有进行中的弹幕导出任务"
+        );
+        assert_eq!(
+            backend.download_action(
+                "resume_text_export",
+                &json!({"requestId": "req-live-export-1"})
+            )["error"],
+            "当前没有可继续的弹幕导出任务"
+        );
+        assert_eq!(
+            backend.download_action(
+                "cancel_text_export",
+                &json!({"requestId": "req-live-export-1"})
+            )["error"],
+            "当前没有可取消的弹幕导出任务"
+        );
+
+        // Successful export with immediate mock fetcher.
+        {
+            let mut state = backend
+                .runtime
+                .inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            state.text_export_fetchers = crate::live_runtime::TextExportFetchers {
+                danmaku: Arc::new(|_, _, _| {
+                    json!({
+                        "success": true,
+                        "source": "official",
+                        "items": [
+                            {"time": 1.0, "text": "好看", "color": "#FFFFFF", "mode": "scroll"},
+                            {"time": 2.0, "text": "冲", "color": "#FFFFFF", "mode": "scroll"}
+                        ],
+                        "total": 2,
+                        "truncated": false,
+                        "partial": false,
+                        "error": "",
+                        "notice": ""
+                    })
+                }),
+                comments: Arc::new(|_, _| Value::Null),
+                details: Arc::new(|_, _| Value::Null),
+            };
+        }
+        let success_fetch = backend.download_action(
+            "export_danmaku_only",
+            &json!({
+                "seriesId": sid,
+                "seriesTitle": "测试剧",
+                "episodes": [{"vid": "7503780574541122623", "vid_index": 2, "title": "第二集"}],
+                "requestId": "req-live-export-2",
+            }),
+        );
+        assert_eq!(success_fetch["success"], true, "{success_fetch}");
+        assert_eq!(success_fetch["exportRequested"], true);
+        assert!(wait_until(5000, || {
+            let value = backend.download_action(
+                "text_export_status",
+                &json!({"requestId": "req-live-export-2"}),
+            );
+            value["active"] == json!(false) && value["status"] == json!("done")
+        }));
+        let done = backend.download_action(
+            "text_export_status",
+            &json!({"requestId": "req-live-export-2"}),
+        );
+        assert_eq!(done["status"], "done", "{done}");
+        assert_eq!(done["active"], false);
+        assert_eq!(done["percent"], 100);
+        assert_eq!(done["done"], 1);
+        assert_eq!(done["ok"], 1);
+        assert_eq!(done["items"], 2);
+        assert_eq!(done["danmaku"]["ok"], 1);
+        assert_eq!(done["danmaku"]["items"], 2);
+        assert_eq!(done["cancelled"], false);
+        let directory = jstr(&done, "directory");
+        assert!(std::fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".danmaku.json")));
+
+        // open_export_folder validates and delegates to the injected shell.
+        let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        backend.shell = ShellService::new(Arc::new(RecordingShell {
+            opened: Arc::clone(&opened),
+        }));
+        let open = backend.download_action("open_export_folder", &json!({"dirPath": directory}));
+        assert_eq!(open["success"], true, "{open}");
+        {
+            let calls = opened.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                calls[0],
+                std::fs::canonicalize(Path::new(&directory))
+                    .unwrap()
+                    .display()
+                    .to_string()
+            );
+        }
+        assert_eq!(
+            backend.download_action("open_export_folder", &json!({"dirPath": ""}))["error"],
+            "缺少文件夹路径"
+        );
+        let outside = std::env::temp_dir().join(format!(
+            "hg-outside-export-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&outside).unwrap();
+        assert_eq!(
+            backend.download_action(
+                "open_export_folder",
+                &json!({"dirPath": outside.display().to_string()})
+            )["error"],
+            "只能打开下载目录中的文件夹"
+        );
+        let _ = std::fs::remove_dir_all(&outside);
+
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_backend_group_movie_prepare_and_release() {
+        let _guard = backend_test_guard();
+        let dir = temp_backend_dir("group-movie");
+        let root = dir.join("downloads");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut backend = LiveBackend::with_data_dir(dir.clone());
+        backend
+            .save_settings(&json!({"root": root.display().to_string()}))
+            .unwrap();
+
+        let ffmpeg = crate::live_runtime::ffmpeg_tool("ffmpeg");
+        let media_dir = dir.join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let mut files = Vec::new();
+        for index in 1..=2 {
+            let file = media_dir.join(format!("clip-{index}.mp4"));
+            let status = std::process::Command::new(&ffmpeg)
+                .args([
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=64x64:d=0.5:r=24",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=44100:cl=stereo",
+                    "-t",
+                    "0.5",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-movflags",
+                    "+faststart",
+                    &file.display().to_string(),
+                ])
+                .status()
+                .expect("spawn ffmpeg");
+            assert!(status.success(), "ffmpeg failed to build test clip");
+            files.push(file);
+        }
+        let sid = "7503745441910017049";
+        let vid1 = "7503780574541122622";
+        let vid2 = "7503780574541122623";
+        {
+            let mut state = backend
+                .runtime
+                .inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for (index, (task_id, vid, file)) in [
+                ("group-task-1", vid1, &files[0]),
+                ("group-task-2", vid2, &files[1]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                state.queue.tasks.push(json!({
+                    "id": task_id,
+                    "status": "completed",
+                    "savePath": file.display().to_string(),
+                    "hongguoInfo": {
+                        "vid": vid,
+                        "series_id": sid,
+                        "vid_index": index + 1,
+                        "series_title": "测试剧",
+                    },
+                }));
+            }
+        }
+        let waiting = backend.desktop_action(
+            "prepare_group_movie",
+            &json!({
+                "requestId": "group-wait",
+                "seriesId": sid,
+                "parts": [
+                    {"vid": "7503780574541122998", "index": 5},
+                    {"vid": "7503780574541122999", "index": 6}
+                ],
+            }),
+        );
+        assert_eq!(waiting["success"], false, "{waiting}");
+        assert_eq!(waiting["waiting"], true);
+
+        let denied_path = backend.desktop_action(
+            "prepare_group_movie",
+            &json!({
+                "requestId": "group-path",
+                "seriesId": sid,
+                "parts": [
+                    {"vid": vid1, "index": 1, "local_path": "/etc/passwd"},
+                    {"vid": vid2, "index": 2}
+                ],
+            }),
+        );
+        assert_eq!(denied_path["success"], false, "{denied_path}");
+        assert_eq!(denied_path["waiting"], true);
+
+        let prepared = backend.desktop_action(
+            "prepare_group_movie",
+            &json!({
+                "requestId": "group-1",
+                "seriesId": sid,
+                "parts": [
+                    {"vid": vid1, "index": 1},
+                    {"vid": vid2, "index": 2}
+                ],
+            }),
+        );
+        assert_eq!(prepared["success"], true, "{prepared}");
+        let url = jstr(&prepared, "url");
+        assert!(Path::new(&url).is_file());
+        let clips = jarr(&prepared, "clips");
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0]["index"], 1);
+        assert_eq!(clips[0]["vid"], vid1);
+        assert_eq!(clips[0]["start"], 0.0);
+        assert!(crate::util::jf64(&clips[0], "duration", 0.0) > 0.0);
+        assert_eq!(clips[1]["index"], 2);
+        assert_eq!(clips[1]["vid"], vid2);
+        assert!(
+            crate::util::jf64(&clips[1], "start", 0.0)
+                >= crate::util::jf64(&clips[0], "duration", 0.0) - 0.01
+        );
+
+        let released = backend.desktop_action("release_group_movie", &json!({"id": "group-1"}));
+        assert_eq!(released["success"], true, "{released}");
+        assert!(ji64(&released, "freed", 0) > 0);
+        assert!(!Path::new(&url).exists());
+        if let Some(parent) = Path::new(&url).parent() {
+            assert!(!parent.exists());
+        }
 
         drop(backend);
         let _ = std::fs::remove_dir_all(&dir);

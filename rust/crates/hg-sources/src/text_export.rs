@@ -2,13 +2,13 @@
 //! `src/native/text-export.js` (synchronous Rust execution; per-target atomic write).
 
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Serialize)]
@@ -93,6 +93,90 @@ pub struct ExportResult {
     pub comments: Tally,
     pub reviews: Tally,
     pub files: Vec<String>,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TextExportProgress {
+    pub done: usize,
+    pub total: usize,
+    pub percent: u8,
+    pub vid_index: Option<i64>,
+    pub ok: u64,
+    pub skipped: u64,
+    pub fail: u64,
+    pub items: u64,
+    pub paused: bool,
+}
+
+#[derive(Default)]
+struct TextExportControlState {
+    paused: bool,
+    cancelled: bool,
+}
+
+pub struct TextExportControl {
+    state: Mutex<TextExportControlState>,
+    wake: Condvar,
+}
+
+#[allow(clippy::new_ret_no_self)]
+impl TextExportControl {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(TextExportControlState::default()),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, TextExportControlState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn pause(&self) -> bool {
+        let mut state = self.lock();
+        if state.cancelled || state.paused {
+            return false;
+        }
+        state.paused = true;
+        true
+    }
+
+    pub fn resume(&self) -> bool {
+        let mut state = self.lock();
+        if state.cancelled || !state.paused {
+            return false;
+        }
+        state.paused = false;
+        self.wake.notify_all();
+        true
+    }
+
+    pub fn cancel(&self) -> bool {
+        let mut state = self.lock();
+        if state.cancelled {
+            return false;
+        }
+        state.cancelled = true;
+        state.paused = false;
+        self.wake.notify_all();
+        true
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.lock().paused
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.lock().cancelled
+    }
+
+    pub fn wait_if_paused(&self) {
+        let mut state = self.lock();
+        while state.paused && !state.cancelled {
+            state = self.wake.wait(state).unwrap_or_else(|p| p.into_inner());
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -564,6 +648,8 @@ pub struct TextExportOptions<'a> {
     pub fetch_comments: Box<dyn FnMut(&str, &str) -> Value + 'a>,
     pub fetch_details: Box<dyn FnMut(&str, usize) -> Value + 'a>,
     pub now_ms: u64,
+    pub on_progress: Option<Box<dyn FnMut(TextExportProgress) + 'a>>,
+    pub control: Option<Arc<TextExportControl>>,
 }
 
 fn record_outcome(tally: &mut Tally, files: &mut Vec<String>, status: WriteStatus) {
@@ -599,12 +685,56 @@ fn record_outcome(tally: &mut Tally, files: &mut Vec<String>, status: WriteStatu
     }
 }
 
+fn progress_vid_index(ep: &Value) -> Option<i64> {
+    let raw = match ep.get("vid_index") {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        Some(Value::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
+        _ => None,
+    };
+    match raw {
+        Some(value) if value.is_finite() && value != 0.0 => {
+            let idx = value.trunc();
+            if idx >= i64::MIN as f64 && idx <= i64::MAX as f64 {
+                Some(idx as i64)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn apply_live_progress(
+    status: Option<&WriteStatus>,
+    ok: &mut u64,
+    skipped: &mut u64,
+    fail: &mut u64,
+    items: &mut u64,
+) {
+    match status {
+        Some(WriteStatus::Ok { item_count, .. }) => {
+            *ok += 1;
+            *items += *item_count as u64;
+        }
+        Some(WriteStatus::Skipped { item_count }) => {
+            *skipped += 1;
+            if let Some(count) = item_count {
+                *items += *count as u64;
+            }
+        }
+        Some(WriteStatus::Fail) => *fail += 1,
+        _ => {}
+    }
+}
+
 pub fn export_series_text(options: TextExportOptions<'_>) -> ExportResult {
     let mut out = ExportResult {
         danmaku: Tally::default(),
         comments: Tally::default(),
         reviews: Tally::default(),
         files: Vec::new(),
+        cancelled: false,
     };
     let want_danmaku = options.kinds.get("danmaku").and_then(Value::as_bool) == Some(true);
     let want_comments = options.kinds.get("comments").and_then(Value::as_bool) == Some(true);
@@ -629,31 +759,83 @@ pub fn export_series_text(options: TextExportOptions<'_>) -> ExportResult {
     }
     let mut opts = options;
     let check_fn = opts.check.take();
-    if want_reviews {
-        let sid = opts.series_id.clone();
-        let limit = opts.reviews_limit;
-        let details = (opts.fetch_details)(&sid, limit);
-        let series_id = opts.series_id.clone();
-        let series_title = opts.series_title.clone();
-        let now = opts.now_ms;
-        let status = write_one(
-            opts.reviews_path.as_deref(),
-            |d| {
-                build_reviews_doc(
-                    &series_id,
-                    &series_title,
-                    d.get("reviews").unwrap_or(&Value::Null),
-                    now,
-                )
-            },
-            |_| details.clone(),
-            check_fn.as_deref(),
-        );
-        record_outcome(&mut out.reviews, &mut out.files, status);
+    let mut on_progress = opts.on_progress.take();
+    let control = opts.control.clone();
+    let is_cancelled = || control.as_ref().map(|c| c.is_cancelled()).unwrap_or(false);
+    let wait_if_paused = || {
+        if let Some(control) = &control {
+            control.wait_if_paused();
+        }
+    };
+    if want_reviews && !is_cancelled() {
+        wait_if_paused();
+        if !is_cancelled() {
+            let sid = opts.series_id.clone();
+            let limit = opts.reviews_limit;
+            let details = (opts.fetch_details)(&sid, limit);
+            let series_id = opts.series_id.clone();
+            let series_title = opts.series_title.clone();
+            let now = opts.now_ms;
+            let status = write_one(
+                opts.reviews_path.as_deref(),
+                |d| {
+                    build_reviews_doc(
+                        &series_id,
+                        &series_title,
+                        d.get("reviews").unwrap_or(&Value::Null),
+                        now,
+                    )
+                },
+                |_| details.clone(),
+                check_fn.as_deref(),
+            );
+            record_outcome(&mut out.reviews, &mut out.files, status);
+        }
     }
     if want_danmaku || want_comments {
-        let mut episode_statuses: Vec<(Option<WriteStatus>, Option<WriteStatus>)> = Vec::new();
+        let total = opts.episodes.len();
+        let mut done = 0usize;
+        let mut live_ok = 0u64;
+        let mut live_skipped = 0u64;
+        let mut live_fail = 0u64;
+        let mut live_items = 0u64;
+        let mut emit_progress = |done: usize,
+                                 vid_index: Option<i64>,
+                                 live_ok: u64,
+                                 live_skipped: u64,
+                                 live_fail: u64,
+                                 live_items: u64| {
+            if let Some(handler) = on_progress.as_mut() {
+                let percent = if total > 0 {
+                    ((done * 100 + total / 2)
+                        .checked_div(total)
+                        .unwrap_or(0)
+                        .min(100)) as u8
+                } else {
+                    100
+                };
+                handler(TextExportProgress {
+                    done,
+                    total,
+                    percent,
+                    vid_index,
+                    ok: live_ok,
+                    skipped: live_skipped,
+                    fail: live_fail,
+                    items: live_items,
+                    paused: control.as_ref().map(|c| c.is_paused()).unwrap_or(false),
+                });
+            }
+        };
+        emit_progress(0, None, 0, 0, 0, 0);
         for ep in opts.episodes.clone() {
+            if is_cancelled() {
+                break;
+            }
+            wait_if_paused();
+            if is_cancelled() {
+                break;
+            }
             let stem: Option<String> = ep
                 .get("savePath")
                 .and_then(Value::as_str)
@@ -679,7 +861,7 @@ pub fn export_series_text(options: TextExportOptions<'_>) -> ExportResult {
                 );
                 d_status = Some(status);
             }
-            if want_comments {
+            if want_comments && !is_cancelled() {
                 let target = stem.as_ref().map(|s| format!("{s}.comments.json"));
                 let series_id = opts.series_id.clone();
                 let series_title = opts.series_title.clone();
@@ -695,21 +877,40 @@ pub fn export_series_text(options: TextExportOptions<'_>) -> ExportResult {
                 );
                 c_status = Some(status);
             }
-            episode_statuses.push((d_status, c_status));
-        }
-        for (d_status, c_status) in episode_statuses {
+            let primary = if want_danmaku {
+                d_status.as_ref()
+            } else {
+                c_status.as_ref()
+            };
+            apply_live_progress(
+                primary,
+                &mut live_ok,
+                &mut live_skipped,
+                &mut live_fail,
+                &mut live_items,
+            );
             if want_danmaku {
-                if let Some(s) = d_status {
-                    record_outcome(&mut out.danmaku, &mut out.files, s);
+                if let Some(status) = d_status {
+                    record_outcome(&mut out.danmaku, &mut out.files, status);
                 }
             }
             if want_comments {
-                if let Some(s) = c_status {
-                    record_outcome(&mut out.comments, &mut out.files, s);
+                if let Some(status) = c_status {
+                    record_outcome(&mut out.comments, &mut out.files, status);
                 }
             }
+            done += 1;
+            emit_progress(
+                done,
+                progress_vid_index(&ep),
+                live_ok,
+                live_skipped,
+                live_fail,
+                live_items,
+            );
         }
     }
+    out.cancelled = is_cancelled();
     out
 }
 
@@ -721,6 +922,7 @@ fn _serialize_outcome(out: &ExportResult) -> String {
             comments: out.comments.clone(),
             reviews: out.reviews.clone(),
             files: out.files.clone(),
+            cancelled: out.cancelled,
         },
     })
     .unwrap()
@@ -773,6 +975,8 @@ mod tests {
                 json!({"success": true, "series_id": SID, "reviews": {"total": 20, "items": [{"author": "u", "content": "剧评"}]}})
             }),
             now_ms: 123456789,
+            on_progress: None,
+            control: None,
         };
         let result = export_series_text(options);
         assert_eq!(
@@ -850,6 +1054,8 @@ mod tests {
             fetch_comments: Box::new(|_, _| Value::Null),
             fetch_details: Box::new(|_, _| Value::Null),
             now_ms: 1,
+            on_progress: None,
+            control: None,
         };
         let result = export_series_text(options);
         assert_eq!(result.danmaku.ok, 1);
@@ -871,6 +1077,8 @@ mod tests {
             fetch_comments: Box::new(|_, _| Value::Null),
             fetch_details: Box::new(|_, _| Value::Null),
             now_ms: 1,
+            on_progress: None,
+            control: None,
         };
         let skipped = export_series_text(options2);
         assert_eq!(
@@ -904,6 +1112,8 @@ mod tests {
             ),
             fetch_details: Box::new(|_, _| Value::Null),
             now_ms: 1,
+            on_progress: None,
+            control: None,
         };
         let unavailable = export_series_text(options);
         assert_eq!(
@@ -927,6 +1137,8 @@ mod tests {
             fetch_comments: Box::new(|_, _| Value::Null),
             fetch_details: Box::new(|_, _| Value::Null),
             now_ms: 1,
+            on_progress: None,
+            control: None,
         };
         let failed = export_series_text(options_check);
         assert_eq!(
@@ -956,6 +1168,8 @@ mod tests {
             fetch_comments: Box::new(|_, _| panic!()),
             fetch_details: Box::new(|_, _| panic!()),
             now_ms: 1,
+            on_progress: None,
+            control: None,
         };
         let result = export_series_text(options);
         assert_eq!(
@@ -966,5 +1180,223 @@ mod tests {
             }
         );
         assert!(result.files.is_empty());
+    }
+
+    #[test]
+    fn control_pause_resume_and_cancel_transitions() {
+        let control = TextExportControl::new();
+        assert!(!control.is_paused());
+        assert!(!control.is_cancelled());
+        assert!(control.pause());
+        assert!(!control.pause());
+        assert!(control.is_paused());
+        assert!(control.resume());
+        assert!(!control.resume());
+        assert!(!control.is_paused());
+        assert!(control.cancel());
+        assert!(!control.cancel());
+        assert!(control.is_cancelled());
+        assert!(!control.pause());
+        assert!(!control.resume());
+    }
+
+    #[test]
+    fn progress_emits_initial_and_per_episode_updates() {
+        let dir = test_dir("progress");
+        let events = Arc::new(Mutex::new(Vec::<TextExportProgress>::new()));
+        let events_ref = events.clone();
+        let episodes: Vec<Value> = (1..=3)
+            .map(|n| {
+                json!({
+                    "vid": format!("750378057454112262{n}"),
+                    "vid_index": n,
+                    "savePath": dir.join(format!("ep{n}.mp4")),
+                })
+            })
+            .collect();
+        let options = TextExportOptions {
+            series_id: SID.into(),
+            series_title: "测试剧".into(),
+            episodes,
+            kinds: json!({"danmaku": true}),
+            reviews_path: None,
+            reviews_limit: 1000,
+            check: None,
+            fetch_danmaku: Box::new(|_, _, _| danmaku_ok()),
+            fetch_comments: Box::new(|_, _| Value::Null),
+            fetch_details: Box::new(|_, _| Value::Null),
+            now_ms: 1,
+            on_progress: Some(Box::new(move |progress| {
+                events_ref.lock().unwrap().push(progress);
+            })),
+            control: None,
+        };
+        let result = export_series_text(options);
+        assert_eq!(result.danmaku.ok, 3);
+        assert!(!result.cancelled);
+        let list = events.lock().unwrap().clone();
+        assert_eq!(list.len(), 4);
+        assert_eq!(
+            list[0],
+            TextExportProgress {
+                done: 0,
+                total: 3,
+                percent: 0,
+                vid_index: None,
+                ok: 0,
+                skipped: 0,
+                fail: 0,
+                items: 0,
+                paused: false,
+            }
+        );
+        for (index, event) in list.iter().enumerate().skip(1) {
+            assert_eq!(event.done, index);
+            assert_eq!(event.total, 3);
+            assert_eq!(event.vid_index, Some(index as i64));
+            assert_eq!(event.ok, index as u64);
+            assert_eq!(event.items, index as u64);
+            assert_eq!(event.skipped, 0);
+            assert_eq!(event.fail, 0);
+            assert_eq!(event.percent, (((index * 100 + 3 / 2) / 3).min(100)) as u8);
+            assert!(!event.paused);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_blocks_until_resume_then_finishes_all_episodes() {
+        let dir = test_dir("pause");
+        let control = TextExportControl::new();
+        let events = Arc::new(Mutex::new(Vec::<TextExportProgress>::new()));
+        let events_ref = events.clone();
+        let ctl = control.clone();
+        let resumed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let resumed_ref = resumed.clone();
+        let handle_slot: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+        let handle_slot_ref = handle_slot.clone();
+        let events_check = events.clone();
+        let episodes: Vec<Value> = (1..=3)
+            .map(|n| {
+                json!({
+                    "vid": format!("750378057454112262{n}"),
+                    "vid_index": n,
+                    "savePath": dir.join(format!("ep{n}.mp4")),
+                })
+            })
+            .collect();
+        let mut calls = 0;
+        let options = TextExportOptions {
+            series_id: SID.into(),
+            series_title: "测试剧".into(),
+            episodes,
+            kinds: json!({"danmaku": true}),
+            reviews_path: None,
+            reviews_limit: 1000,
+            check: None,
+            fetch_danmaku: Box::new(move |_, _, _| {
+                calls += 1;
+                if calls == 1 {
+                    ctl.pause();
+                    let resumer = ctl.clone();
+                    let events_watch = events_check.clone();
+                    let resumed_flag = resumed_ref.clone();
+                    let handle = std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                        assert_eq!(
+                            events_watch.lock().unwrap().len(),
+                            2,
+                            "progress must stay blocked while paused"
+                        );
+                        resumed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        resumer.resume();
+                    });
+                    *handle_slot_ref.lock().unwrap() = Some(handle);
+                }
+                danmaku_ok()
+            }),
+            fetch_comments: Box::new(|_, _| Value::Null),
+            fetch_details: Box::new(|_, _| Value::Null),
+            now_ms: 1,
+            on_progress: Some(Box::new(move |progress| {
+                events_ref.lock().unwrap().push(progress);
+            })),
+            control: Some(control.clone()),
+        };
+        let result = export_series_text(options);
+        if let Some(handle) = handle_slot.lock().unwrap().take() {
+            handle.join().unwrap();
+        }
+        assert_eq!(result.danmaku.ok, 3);
+        assert!(!result.cancelled);
+        assert!(resumed.load(std::sync::atomic::Ordering::SeqCst));
+        let list = events.lock().unwrap().clone();
+        assert_eq!(list.len(), 4);
+        assert!(list[1].paused);
+        assert!(!list[3].paused);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_stops_remaining_episodes_and_preserves_written_files() {
+        let dir = test_dir("cancel");
+        let control = TextExportControl::new();
+        let events = Arc::new(Mutex::new(Vec::<TextExportProgress>::new()));
+        let events_ref = events.clone();
+        let ctl = control.clone();
+        let comment_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let comment_calls_ref = comment_calls.clone();
+        let episodes: Vec<Value> = (1..=3)
+            .map(|n| {
+                json!({
+                    "vid": format!("750378057454112262{n}"),
+                    "vid_index": n,
+                    "savePath": dir.join(format!("ep{n}.mp4")),
+                })
+            })
+            .collect();
+        let mut calls = 0;
+        let options = TextExportOptions {
+            series_id: SID.into(),
+            series_title: "测试剧".into(),
+            episodes,
+            kinds: json!({"danmaku": true, "comments": true}),
+            reviews_path: None,
+            reviews_limit: 1000,
+            check: None,
+            fetch_danmaku: Box::new(move |_, _, _| {
+                calls += 1;
+                if calls == 1 {
+                    ctl.cancel();
+                }
+                danmaku_ok()
+            }),
+            fetch_comments: Box::new(move |_, _| {
+                comment_calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                json!({"success": true, "episode_id": VID, "items": [], "total": 0, "source_limited": false})
+            }),
+            fetch_details: Box::new(|_, _| Value::Null),
+            now_ms: 1,
+            on_progress: Some(Box::new(move |progress| {
+                events_ref.lock().unwrap().push(progress);
+            })),
+            control: Some(control.clone()),
+        };
+        let result = export_series_text(options);
+        assert!(result.cancelled);
+        assert_eq!(result.danmaku.ok, 1);
+        assert_eq!(result.danmaku.fail, 0);
+        assert_eq!(result.comments.ok, 0);
+        assert_eq!(result.comments.fail, 0);
+        assert_eq!(comment_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(dir.join("ep1.danmaku.json").exists());
+        assert!(!dir.join("ep2.danmaku.json").exists());
+        assert!(!dir.join("ep3.danmaku.json").exists());
+        let list = events.lock().unwrap().clone();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].done, 1);
+        assert_eq!(list[1].ok, 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

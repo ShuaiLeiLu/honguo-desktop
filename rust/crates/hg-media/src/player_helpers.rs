@@ -1,6 +1,7 @@
 //! Player interaction helpers compatible with `src/components/playerHelpers.mjs`.
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const PREFETCH_RETRY_MS: u64 = 15_000;
@@ -127,7 +128,7 @@ pub fn normalize_skip_seconds(value: Option<&Value>) -> f64 {
     if !n.is_finite() {
         return 0.0;
     }
-    (n + 0.5).floor().max(0.0).min(SERIES_SKIP_SECONDS_MAX)
+    (n + 0.5).floor().clamp(0.0, SERIES_SKIP_SECONDS_MAX)
 }
 
 pub fn normalize_series_skip_settings(value: Option<&Value>) -> Value {
@@ -249,6 +250,97 @@ pub fn should_sync_cloud_progress(
     last_sync_at == 0 || now.saturating_sub(last_sync_at) >= CLOUD_SYNC_INTERVAL_MS
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupEpisodeRef {
+    pub vid_index: i64,
+    pub vid: String,
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeGroup {
+    pub number: usize,
+    pub first: i64,
+    pub last: i64,
+    pub range: String,
+    pub members: Vec<GroupEpisodeRef>,
+    pub playable: Vec<GroupEpisodeRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeGrouping {
+    pub groups: Vec<EpisodeGroup>,
+    pub active_index: usize,
+    pub next: Option<GroupEpisodeRef>,
+    pub previous: Option<GroupEpisodeRef>,
+    pub window: Vec<GroupEpisodeRef>,
+}
+
+/// Ports `episodeGroups(episodes, size, currentIndex)` from
+/// `src/components/playerHelpers.mjs`. Group positions are presentation only.
+pub fn episode_groups(
+    episodes: &[GroupEpisodeRef],
+    size: usize,
+    current_index: i64,
+) -> Option<EpisodeGrouping> {
+    if size < 2 || episodes.is_empty() {
+        return None;
+    }
+    let mut groups: Vec<EpisodeGroup> = Vec::new();
+    let mut active_index: Option<usize> = None;
+    for (chunk_index, members) in episodes.chunks(size).enumerate() {
+        let playable: Vec<GroupEpisodeRef> =
+            members.iter().filter(|ep| !ep.locked).cloned().collect();
+        let first = members.first()?.vid_index;
+        let last = members.last()?.vid_index;
+        let range = if first == last {
+            first.to_string()
+        } else {
+            format!("{first}–{last}")
+        };
+        let group = EpisodeGroup {
+            number: groups.len() + 1,
+            first,
+            last,
+            range,
+            members: members.to_vec(),
+            playable,
+        };
+        if members.iter().any(|ep| ep.vid_index == current_index) {
+            active_index = Some(chunk_index);
+        }
+        groups.push(group);
+    }
+    let active_index = active_index?;
+    let following: Vec<&EpisodeGroup> = groups
+        .iter()
+        .skip(active_index + 1)
+        .filter(|group| !group.playable.is_empty())
+        .collect();
+    let previous_group = groups[..active_index]
+        .iter()
+        .rev()
+        .find(|group| !group.playable.is_empty());
+    let next = following
+        .first()
+        .and_then(|group| group.playable.first())
+        .cloned();
+    let previous = previous_group
+        .and_then(|group| group.playable.first())
+        .cloned();
+    let mut window: Vec<GroupEpisodeRef> = groups[active_index].members.clone();
+    for group in following.iter().take(2) {
+        window.extend(group.members.iter().cloned());
+    }
+    Some(EpisodeGrouping {
+        groups,
+        active_index,
+        next,
+        previous,
+        window,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +430,64 @@ mod tests {
         assert!(should_sync_cloud_progress(false, 10.0, 0.0, 100, 0));
         assert!(!should_sync_cloud_progress(false, 10.0, 0.0, 100, 1));
         assert!(should_sync_cloud_progress(true, 10.0, 0.0, 100, 1));
+    }
+
+    fn ep(index: i64, locked: bool) -> GroupEpisodeRef {
+        GroupEpisodeRef {
+            vid_index: index,
+            vid: format!("v{index}"),
+            locked,
+        }
+    }
+
+    #[test]
+    fn episode_groups_matches_reference_long_series_cases() {
+        let long_series: Vec<GroupEpisodeRef> = (1..=1003).map(|index| ep(index, false)).collect();
+        let middle = episode_groups(&long_series, 10, 457).unwrap();
+        assert_eq!(middle.groups.len(), 101);
+        assert_eq!(middle.groups[middle.active_index].range, "451–460");
+        assert_eq!(middle.active_index, 45);
+        assert_eq!(middle.next.as_ref().unwrap().vid_index, 461);
+        assert_eq!(middle.window.last().unwrap().vid_index, 480);
+        let tail = episode_groups(&long_series, 10, 1003).unwrap();
+        assert_eq!(tail.groups[tail.active_index].range, "1001–1003");
+        assert_eq!(tail.window.len(), 3);
+        assert!(tail.next.is_none());
+        let flat: Vec<GroupEpisodeRef> = tail
+            .groups
+            .iter()
+            .flat_map(|group| group.members.iter().cloned())
+            .collect();
+        assert_eq!(flat, long_series);
+    }
+
+    #[test]
+    fn episode_groups_handles_locks_gaps_and_invalid_inputs() {
+        assert!(episode_groups(&[], 10, 1).is_none());
+        assert!(episode_groups(&[ep(1, false)], 1, 1).is_none());
+        assert!(episode_groups(&[ep(1, false), ep(2, false)], 10, 99).is_none());
+        // Single-position group range has no dash.
+        let single = episode_groups(&[ep(5, false)], 10, 5).unwrap();
+        assert_eq!(single.groups[0].range, "5");
+        assert_eq!(single.window.len(), 1);
+        // Locked members are skipped for next/previous but stay in window.
+        let episodes = vec![
+            ep(1, false),
+            ep(2, false),
+            ep(3, true),
+            ep(4, true),
+            ep(5, true),
+            ep(6, false),
+            ep(7, false),
+        ];
+        let grouping = episode_groups(&episodes, 2, 1).unwrap();
+        assert_eq!(grouping.next.as_ref().unwrap().vid_index, 6);
+        assert!(grouping.previous.is_none());
+        assert_eq!(grouping.window.len(), 5);
+        assert_eq!(grouping.window.last().unwrap().vid_index, 7);
+        let tail_group = episode_groups(&episodes, 2, 7).unwrap();
+        assert!(tail_group.next.is_none());
+        assert_eq!(tail_group.previous.as_ref().unwrap().vid_index, 6);
+        assert_eq!(tail_group.groups.last().unwrap().range, "7");
     }
 }

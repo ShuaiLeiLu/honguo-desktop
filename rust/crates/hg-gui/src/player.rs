@@ -2,8 +2,10 @@
 //! danmaku/comments, cast, screenshot, enhancement and PiP-like window states.
 
 use crate::media::{Frame, MediaEngine, MediaInfo};
-use crate::util::{as_i64_value, jarr, jbool, ji64, jstr, jstr_at, now_ms};
+use crate::util::{jarr, jbool, ji64, jstr, jstr_at, now_ms};
+use hg_media::player_helpers::{episode_groups, EpisodeGroup, EpisodeGrouping, GroupEpisodeRef};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,7 +185,7 @@ impl DanmakuSettings {
     }
     pub fn blocked_list(&self) -> Vec<String> {
         self.blocked_words
-            .split(|c| c == '\n' || c == ',' || c == '，')
+            .split(['\n', ',', '，'])
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect()
@@ -234,6 +236,34 @@ pub enum ConfirmAction {
     DeleteSelected,
     ClearLibrary,
     DeleteFiles,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GroupMovieClipInfo {
+    pub index: i64,
+    pub vid: String,
+    pub start: f32,
+    pub duration: f32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CleanupReport {
+    pub sid: String,
+    pub label: String,
+    pub note: String,
+    pub failed: bool,
+}
+
+/// Map an absolute position inside a joined group movie to the local offset of
+/// the active clip, clamped to that clip's duration.
+pub fn clip_local_position(media_position: f32, clip: &GroupMovieClipInfo) -> f32 {
+    (media_position - clip.start).clamp(0.0, clip.duration.max(0.0))
+}
+
+/// Timed danmaku are stored relative to the original episode, so subtract the
+/// active clip's start offset and never go negative.
+pub fn clip_danmaku_position(media_position: f32, clip_offset: f32) -> f32 {
+    (media_position - clip_offset).max(0.0)
 }
 
 #[derive(Debug, Clone)]
@@ -334,6 +364,20 @@ pub struct PlayerState {
     pub clock_drift: f32,
     /// Timestamp of the most recent clock calibration.
     pub last_clock_sync_ms: i64,
+    /// Grouping size for the current series; 0 disables grouping.
+    pub group_size: usize,
+    /// User draft for the grouping size input (defaults to "10").
+    pub group_draft: String,
+    pub group_movie_id: Option<String>,
+    pub group_movie_url: Option<String>,
+    pub group_movie_clips: Vec<GroupMovieClipInfo>,
+    pub group_movie_notice: String,
+    pub watched_in_group: HashMap<i64, String>,
+    pub cleanup_report: Option<CleanupReport>,
+    /// Movie id left behind by a series switch, released once by the page.
+    pub pending_release_movie_id: Option<String>,
+    /// Set when playback reaches the end of a group; consumed by the page.
+    pub group_end_pending: Option<usize>,
 }
 
 impl Default for PlayerState {
@@ -430,6 +474,16 @@ impl Default for PlayerState {
             buffering_label: String::new(),
             clock_drift: 0.0,
             last_clock_sync_ms: 0,
+            group_size: 0,
+            group_draft: "10".into(),
+            group_movie_id: None,
+            group_movie_url: None,
+            group_movie_clips: Vec::new(),
+            group_movie_notice: String::new(),
+            watched_in_group: HashMap::new(),
+            cleanup_report: None,
+            pending_release_movie_id: None,
+            group_end_pending: None,
         }
     }
 }
@@ -604,7 +658,21 @@ impl PlayerState {
         resume: bool,
         local_paths: &std::collections::HashMap<i64, String>,
     ) {
-        self.series_id = jstr(detail, "series_id");
+        let next_sid = jstr(detail, "series_id");
+        if !self.series_id.is_empty() && self.series_id != next_sid {
+            if let Some(id) = self.group_movie_id.take() {
+                self.pending_release_movie_id = Some(id);
+            }
+            self.group_movie_url = None;
+            self.group_movie_clips.clear();
+            self.group_movie_notice.clear();
+            self.group_size = 0;
+            self.group_draft = "10".into();
+            self.watched_in_group.clear();
+            self.cleanup_report = None;
+            self.group_end_pending = None;
+        }
+        self.series_id = next_sid;
         self.series_title = jstr(detail, "series_title");
         self.cover = jstr(detail, "cover");
         self.description = jstr(detail, "description");
@@ -709,6 +777,25 @@ impl PlayerState {
         self.online_url = ep.online_url.clone();
         self.online_headers = ep.online_headers.clone();
         self.online_decryption_key = ep.online_decryption_key.clone();
+        if self
+            .group_movie_url
+            .as_deref()
+            .map(|u| !u.is_empty())
+            .unwrap_or(false)
+            && self
+                .group_movie_clips
+                .iter()
+                .any(|c| c.index == self.current_index)
+        {
+            self.duration = self.group_movie_total_duration();
+            self.media_info = MediaInfo::default();
+            self.status = PlaybackStatus::Loading;
+            self.error.clear();
+            self.preparing = false;
+            self.buffering_progress = 0.0;
+            self.buffering_label.clear();
+            return;
+        }
         if let Some(path) = self.local_path.clone() {
             self.load_local_media(&path);
         } else if self.online_url.is_some() {
@@ -773,6 +860,18 @@ impl PlayerState {
     }
 
     pub fn current_media_path(&self) -> Option<String> {
+        if self
+            .group_movie_url
+            .as_deref()
+            .map(|url| !url.is_empty())
+            .unwrap_or(false)
+            && self
+                .group_movie_clips
+                .iter()
+                .any(|c| c.index == self.current_index)
+        {
+            return self.group_movie_url.clone();
+        }
         self.local_path.clone().or_else(|| self.online_url.clone())
     }
 
@@ -806,7 +905,9 @@ impl PlayerState {
                 self.buffering_label.clear();
                 self.status = PlaybackStatus::Ready;
                 self.error.clear();
-                self.apply_intro_skip();
+                if !self.group_movie_active() {
+                    self.apply_intro_skip();
+                }
                 self.last_frame_at = -1.0;
                 Ok(info)
             }
@@ -822,6 +923,9 @@ impl PlayerState {
     }
 
     pub fn apply_intro_skip(&mut self) {
+        if self.group_movie_active() {
+            return;
+        }
         if !self.intro_seek_applied && self.skip_intro > 0.0 {
             let intro = self.skip_intro as f32;
             if self.duration > 0.0 && intro < self.duration - 1.0 && self.position < intro {
@@ -836,9 +940,7 @@ impl PlayerState {
             return;
         }
         if let PlaybackStatus::Error(_) = self.status {
-            self.status = if self.local_path.is_some() {
-                PlaybackStatus::Loading
-            } else if self.online_url.is_some() {
+            self.status = if self.local_path.is_some() || self.online_url.is_some() {
                 PlaybackStatus::Loading
             } else {
                 PlaybackStatus::Idle
@@ -938,6 +1040,310 @@ impl PlayerState {
             .map(|ep| ep.vid_index)
     }
 
+    /// Original episode references used for multi-episode grouping.
+    pub fn group_refs(&self) -> Vec<GroupEpisodeRef> {
+        self.episodes
+            .iter()
+            .map(|ep| GroupEpisodeRef {
+                vid_index: ep.vid_index,
+                vid: ep.vid.clone(),
+                locked: ep.locked,
+            })
+            .collect()
+    }
+
+    /// Active grouping for the current episode, or `None` when grouping is off.
+    pub fn grouping(&self) -> Option<EpisodeGrouping> {
+        episode_groups(&self.group_refs(), self.group_size, self.current_index)
+    }
+
+    pub fn active_group(&self) -> Option<EpisodeGroup> {
+        let grouping = self.grouping()?;
+        grouping.groups.get(grouping.active_index).cloned()
+    }
+
+    pub fn grouping_next_index(&self) -> Option<i64> {
+        self.grouping()?.next.map(|ep| ep.vid_index)
+    }
+
+    pub fn grouping_prev_index(&self) -> Option<i64> {
+        self.grouping()?.previous.map(|ep| ep.vid_index)
+    }
+
+    pub fn next_in_group_index(&self) -> Option<i64> {
+        let group = self.active_group()?;
+        if let Some(pos) = group
+            .playable
+            .iter()
+            .position(|ep| ep.vid_index == self.current_index)
+        {
+            return group.playable.get(pos + 1).map(|ep| ep.vid_index);
+        }
+        group
+            .playable
+            .iter()
+            .find(|ep| ep.vid_index > self.current_index)
+            .map(|ep| ep.vid_index)
+    }
+
+    pub fn active_group_clip(&self) -> Option<&GroupMovieClipInfo> {
+        self.group_movie_clips
+            .iter()
+            .find(|clip| clip.index == self.current_index)
+    }
+
+    pub fn group_movie_active(&self) -> bool {
+        self.group_movie_url
+            .as_deref()
+            .map(|url| !url.is_empty())
+            .unwrap_or(false)
+            && self.active_group_clip().is_some()
+    }
+
+    pub fn group_movie_total_duration(&self) -> f32 {
+        self.group_movie_clips
+            .iter()
+            .map(|clip| clip.duration.max(0.0))
+            .sum()
+    }
+
+    pub fn clip_offset(&self) -> f32 {
+        self.active_group_clip()
+            .map(|clip| clip.start)
+            .unwrap_or(0.0)
+    }
+
+    pub fn displayed_position(&self) -> f32 {
+        self.active_group_clip()
+            .map(|clip| clip_local_position(self.position, clip))
+            .unwrap_or(self.position)
+    }
+
+    pub fn displayed_duration(&self) -> f32 {
+        self.active_group_clip()
+            .map(|clip| clip.duration.max(0.0))
+            .unwrap_or(self.duration)
+    }
+
+    /// Playback position to persist for the current original episode.
+    pub fn persisted_position(&self) -> f32 {
+        self.active_group_clip()
+            .map(|clip| clip_local_position(self.position, clip))
+            .unwrap_or(self.position)
+    }
+
+    /// Timed danmaku lookup position relative to the current original episode.
+    pub fn danmaku_position(&self) -> f32 {
+        clip_danmaku_position(self.position, self.clip_offset())
+    }
+
+    /// Current equal-segment group seek value in `0..=playable.len()`.
+    pub fn group_seek_value(&self) -> Option<f32> {
+        let group = self.active_group()?;
+        let items = &group.playable;
+        if items.is_empty() {
+            return None;
+        }
+        let index = items
+            .iter()
+            .position(|ep| ep.vid_index == self.current_index)
+            .unwrap_or(0) as f32;
+        let duration = self.displayed_duration();
+        let progress = if duration > 0.0 {
+            (self.displayed_position() / duration).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Some(index + progress)
+    }
+
+    pub fn group_seek_label(&self, raw_value: f32) -> String {
+        let Some(group) = self.active_group() else {
+            return String::new();
+        };
+        let items = &group.playable;
+        if items.is_empty() {
+            return String::new();
+        }
+        let value = raw_value.clamp(0.0, items.len() as f32);
+        let index = (value.floor() as usize).min(items.len() - 1);
+        let pct = ((value - index as f32) * 100.0).round().clamp(0.0, 100.0) as i64;
+        format!(
+            "第 {} 大集 · 原第 {} 集 · {}%",
+            group.number, items[index].vid_index, pct
+        )
+    }
+
+    pub fn resolve_group_seek_value(&self, raw_value: f32) -> Option<(GroupEpisodeRef, f32)> {
+        let group = self.active_group()?;
+        let items = &group.playable;
+        if items.is_empty() {
+            return None;
+        }
+        let count = items.len() as f32;
+        let value = raw_value.clamp(0.0, count);
+        let index = (value.floor() as usize).min(items.len() - 1);
+        let part = (value - index as f32).clamp(0.0, 1.0);
+        Some((items[index].clone(), part))
+    }
+
+    pub fn resolve_group_seek_fraction(&self, fraction: f32) -> Option<(GroupEpisodeRef, f32)> {
+        let group = self.active_group()?;
+        let count = group.playable.len() as f32;
+        self.resolve_group_seek_value(fraction.clamp(0.0, 1.0) * count)
+    }
+
+    /// Seek within the active clip's displayed timeline, preserving the clip
+    /// offset when a continuous group movie is playing.
+    pub fn seek_displayed(&mut self, seconds: f32) {
+        if let Some(clip) = self.active_group_clip().cloned() {
+            let local = seconds.clamp(0.0, clip.duration.max(0.0));
+            self.seek(clip.start + local);
+        } else {
+            self.seek(seconds);
+        }
+    }
+
+    pub fn apply_group_movie(&mut self, id: &str, url: &str, clips: Vec<GroupMovieClipInfo>) {
+        let old_index = self.current_index;
+        let local = if self.group_movie_clips.is_empty() {
+            self.position
+        } else {
+            self.displayed_position()
+        };
+        self.group_movie_id = Some(id.to_string());
+        self.group_movie_url = Some(url.to_string());
+        self.group_movie_clips = clips;
+        self.group_movie_notice = "连续音画已就绪".into();
+        if let Some(clip) = self
+            .group_movie_clips
+            .iter()
+            .find(|clip| clip.index == old_index)
+            .cloned()
+        {
+            self.position = clip.start + local.clamp(0.0, clip.duration.max(0.0));
+        } else if let Some(first) = self.group_movie_clips.first() {
+            self.position = first.start;
+        }
+        self.duration = self.group_movie_total_duration();
+        self.status = PlaybackStatus::Loading;
+        self.error.clear();
+        self.preparing = false;
+        self.buffering_progress = 0.0;
+        self.buffering_label.clear();
+        self.intro_seek_applied = true;
+        self.outro_triggered = false;
+        self.last_frame_at = -1.0;
+    }
+
+    /// Clear continuous-movie state, returning its id and the displayed
+    /// position (relative to the current clip) for a clean episode fallback.
+    pub fn release_group_movie_state(&mut self) -> (Option<String>, f32) {
+        let local = self.displayed_position();
+        let id = self.group_movie_id.take();
+        self.group_movie_url = None;
+        self.group_movie_clips.clear();
+        self.group_movie_notice.clear();
+        self.position = local;
+        (id, local)
+    }
+
+    pub fn record_watched_in_group(&mut self, vid_index: i64, vid: &str) {
+        if vid_index > 0 && !vid.is_empty() {
+            self.watched_in_group.insert(vid_index, vid.to_string());
+        }
+    }
+
+    /// Follow the playing clip inside a continuous group movie. Returns the
+    /// old and new episode indexes when the active chapter changes.
+    pub fn sync_group_movie_chapter(&mut self, natural: bool) -> Option<(i64, i64)> {
+        if self.group_movie_clips.is_empty() {
+            return None;
+        }
+        let clip = self
+            .group_movie_clips
+            .iter()
+            .rev()
+            .find(|clip| self.position + 0.00001 >= clip.start)
+            .or_else(|| self.group_movie_clips.first())?
+            .clone();
+        if clip.index == self.current_index {
+            return None;
+        }
+        let old = self.current_index;
+        let old_vid = self
+            .episodes
+            .iter()
+            .find(|ep| ep.vid_index == old)
+            .map(|ep| ep.vid.clone())
+            .or_else(|| {
+                self.group_movie_clips
+                    .iter()
+                    .find(|clip| clip.index == old)
+                    .map(|clip| clip.vid.clone())
+            })
+            .unwrap_or_default();
+        self.current_index = clip.index;
+        self.target_vid_index = clip.index;
+        self.intro_seek_applied = true;
+        self.outro_triggered = false;
+        if natural {
+            self.record_watched_in_group(old, &old_vid);
+        }
+        Some((old, clip.index))
+    }
+
+    fn advance_after_episode_end(&mut self, skipped_outro: bool) -> bool {
+        let next_in_group = self.next_in_group_index();
+        if next_in_group.is_some() || self.active_group().is_some() {
+            if let Some(next) = next_in_group {
+                self.auto_advancing = true;
+                self.change_episode(next);
+                self.auto_advancing = false;
+                self.toast = if skipped_outro {
+                    "已跳过片尾，自动连播下一集".into()
+                } else {
+                    "自动连播下一集".into()
+                };
+                self.toast_at_ms = now_ms();
+                return true;
+            }
+            let old_vid = self.episode().map(|ep| ep.vid.clone()).unwrap_or_default();
+            self.record_watched_in_group(self.current_index, &old_vid);
+            if let Some(group) = self.active_group() {
+                self.group_end_pending = Some(group.number);
+            }
+            if self.auto_next {
+                if let Some(next_group) = self.grouping_next_index() {
+                    self.auto_advancing = true;
+                    self.change_episode(next_group);
+                    self.auto_advancing = false;
+                    self.toast = if skipped_outro {
+                        "已跳过片尾，自动连播下一集".into()
+                    } else {
+                        "自动连播下一集".into()
+                    };
+                    self.toast_at_ms = now_ms();
+                    return true;
+                }
+            }
+            return false;
+        }
+        if self.auto_next && self.next_episode_index().is_some() {
+            self.auto_advancing = true;
+            self.next_episode();
+            self.auto_advancing = false;
+            self.toast = if skipped_outro {
+                "已跳过片尾，自动连播下一集".into()
+            } else {
+                "自动连播下一集".into()
+            };
+            self.toast_at_ms = now_ms();
+            return true;
+        }
+        false
+    }
+
     pub fn change_episode(&mut self, vid_index: i64) -> bool {
         let Some(ep) = self.episodes.iter().find(|e| e.vid_index == vid_index) else {
             return false;
@@ -947,8 +1353,13 @@ impl PlayerState {
             self.toast_at_ms = now_ms();
             return false;
         }
+        let movie_start = self
+            .group_movie_clips
+            .iter()
+            .find(|clip| clip.index == vid_index)
+            .map(|clip| clip.start);
         self.current_index = vid_index;
-        self.position = 0.0;
+        self.position = movie_start.unwrap_or(0.0);
         self.paused = false;
         self.intro_seek_applied = false;
         self.outro_triggered = false;
@@ -987,22 +1398,23 @@ impl PlayerState {
             let reaches_outro = outro > 0.0 && self.position >= (self.duration - outro).max(0.0);
             if reaches_outro && !self.outro_triggered {
                 self.outro_triggered = true;
-                if self.auto_next && self.next_episode_index().is_some() {
-                    self.auto_advancing = true;
-                    self.next_episode();
-                    self.auto_advancing = false;
-                    self.toast = "已跳过片尾，自动连播下一集".into();
-                    self.toast_at_ms = now_ms();
+                let within_group = self.next_in_group_index().is_some();
+                if (self.auto_next || within_group) && self.advance_after_episode_end(true) {
                     return true;
+                }
+                if self.active_group().is_some() && !within_group {
+                    let old_vid = self.episode().map(|ep| ep.vid.clone()).unwrap_or_default();
+                    self.record_watched_in_group(self.current_index, &old_vid);
+                    if let Some(group) = self.active_group() {
+                        self.group_end_pending = Some(group.number);
+                    }
+                    self.position = self.duration;
+                    self.paused = true;
+                    return false;
                 }
             }
             if self.position >= self.duration {
-                if self.auto_next && self.next_episode_index().is_some() {
-                    self.auto_advancing = true;
-                    self.next_episode();
-                    self.auto_advancing = false;
-                    self.toast = "自动连播下一集".into();
-                    self.toast_at_ms = now_ms();
+                if self.advance_after_episode_end(false) {
                     return true;
                 }
                 self.position = self.duration;
@@ -1125,10 +1537,11 @@ impl PlayerState {
             self.toast_at_ms = now_ms();
             return false;
         }
+        let time = self.danmaku_position();
         self.danmaku_items.push(DanmakuItem {
             id: format!("local-{}", now_ms()),
             content: text.chars().take(200).collect(),
-            time: self.position,
+            time,
             color: "#ffffff".into(),
             mode: "scroll".into(),
             likes: 0,
@@ -1168,9 +1581,10 @@ impl PlayerState {
         } else {
             4.5 / self.danmaku.speed.max(0.5)
         };
+        let position = self.danmaku_position();
         self.danmaku_items
             .iter()
-            .filter(|item| item.time <= self.position + 0.5 && self.position - item.time <= window)
+            .filter(|item| item.time <= position + 0.5 && position - item.time <= window)
             .take(self.danmaku.density_limit())
             .collect()
     }
@@ -1461,7 +1875,7 @@ mod tests {
         state.position = 94.0;
         state.tick(1.0); // 96 >= 95 -> auto-next (skips locked ep2 to ep3)
         assert_eq!(state.current_index, 3);
-        assert!(state.outro_triggered == false || state.current_index == 3);
+        assert!(!state.outro_triggered || state.current_index == 3);
     }
 
     #[test]
@@ -1596,6 +2010,136 @@ mod tests {
         assert_eq!(state.status, PlaybackStatus::Error("网络中断".into()));
         assert_eq!(state.prepare_status_label(), "播放失败：网络中断");
         assert_eq!(state.error, "网络中断");
+    }
+
+    #[test]
+    fn episode_grouping_seek_and_clip_offsets_are_consistent() {
+        let mut state = PlayerState::new();
+        state.series_id = "7000000000000000001".into();
+        state.series_title = "分组测试".into();
+        state.episodes = (1..=10)
+            .map(|index| Episode {
+                vid: format!("v{index}"),
+                vid_index: index,
+                title: String::new(),
+                ..Default::default()
+            })
+            .collect();
+        state.group_size = 3;
+        state.group_draft = "3".into();
+        state.current_index = 2;
+        state.target_vid_index = 2;
+        state.duration = 60.0;
+        state.position = 30.0;
+        state.status = PlaybackStatus::Ready;
+        state.paused = true;
+
+        let grouping = state.grouping().expect("grouping should be active");
+        assert_eq!(grouping.groups.len(), 4);
+        let active = &grouping.groups[grouping.active_index];
+        assert_eq!(active.number, 1);
+        assert_eq!(active.range, "1–3");
+        let value = state.group_seek_value().unwrap();
+        assert!((value - 1.5).abs() < 0.001);
+        assert_eq!(state.group_seek_label(value), "第 1 大集 · 原第 2 集 · 50%");
+        let (target, part) = state.resolve_group_seek_value(1.5).unwrap();
+        assert_eq!(target.vid_index, 2);
+        assert!((part - 0.5).abs() < 0.001);
+        let (target, part) = state.resolve_group_seek_fraction(0.5).unwrap();
+        assert_eq!(target.vid_index, 2);
+        assert!((part - 0.5).abs() < 0.001);
+        let (target, part) = state.resolve_group_seek_value(2.0).unwrap();
+        assert_eq!(target.vid_index, 3);
+        assert!(part.abs() < 0.001);
+        assert_eq!(state.next_in_group_index(), Some(3));
+        assert_eq!(state.grouping_next_index(), Some(4));
+
+        let clips = vec![
+            GroupMovieClipInfo {
+                index: 1,
+                vid: "v1".into(),
+                start: 0.0,
+                duration: 60.0,
+            },
+            GroupMovieClipInfo {
+                index: 2,
+                vid: "v2".into(),
+                start: 60.0,
+                duration: 60.0,
+            },
+            GroupMovieClipInfo {
+                index: 3,
+                vid: "v3".into(),
+                start: 120.0,
+                duration: 60.0,
+            },
+        ];
+        state.apply_group_movie("g1", "/tmp/group.mp4", clips);
+        assert!(state.group_movie_active());
+        assert_eq!(state.clip_offset(), 60.0);
+        state.position = 90.0;
+        assert!((state.displayed_position() - 30.0).abs() < 0.001);
+        assert!((state.persisted_position() - 30.0).abs() < 0.001);
+        assert!((state.danmaku_position() - 30.0).abs() < 0.001);
+        assert!((clip_local_position(75.0, &state.group_movie_clips[1]) - 15.0).abs() < 0.001);
+        assert_eq!(clip_local_position(10.0, &state.group_movie_clips[1]), 0.0);
+        assert_eq!(clip_danmaku_position(90.0, 60.0), 30.0);
+        assert_eq!(clip_danmaku_position(50.0, 60.0), 0.0);
+
+        state.position = 125.0;
+        let changed = state.sync_group_movie_chapter(true).unwrap();
+        assert_eq!(changed, (2, 3));
+        assert_eq!(state.current_index, 3);
+        assert_eq!(
+            state.watched_in_group.get(&2).map(String::as_str),
+            Some("v2")
+        );
+
+        state.position = 155.0;
+        let (id, local) = state.release_group_movie_state();
+        assert_eq!(id.as_deref(), Some("g1"));
+        assert!((local - 35.0).abs() < 0.001);
+        assert!(!state.group_movie_active());
+        assert!((state.position - 35.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn grouped_playback_advances_within_group_and_tracks_group_end() {
+        let mut state = PlayerState::new();
+        state.episodes = (1..=6)
+            .map(|index| Episode {
+                vid: format!("v{index}"),
+                vid_index: index,
+                ..Default::default()
+            })
+            .collect();
+        state.group_size = 3;
+        state.duration = 10.0;
+        state.status = PlaybackStatus::Ready;
+        state.paused = false;
+        state.auto_next = false;
+        state.current_index = 1;
+        state.position = 9.9;
+        assert!(state.tick(0.2));
+        assert_eq!(
+            state.current_index, 2,
+            "within-group end advances even with auto_next off"
+        );
+        assert!(state.group_end_pending.is_none());
+
+        state.current_index = 3;
+        state.position = 9.9;
+        state.duration = 10.0;
+        state.paused = false;
+        state.status = PlaybackStatus::Ready;
+        state.tick(0.2);
+        assert_eq!(state.current_index, 3);
+        assert_eq!(state.group_end_pending, Some(1));
+        assert!(state.paused);
+        assert_eq!(
+            state.watched_in_group.get(&3).map(String::as_str),
+            Some("v3")
+        );
     }
 
     #[test]

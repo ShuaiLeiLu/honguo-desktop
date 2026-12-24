@@ -2,12 +2,15 @@
 //! No demo data paths exist here: every operation uses the real hg-download,
 //! hg-media and hg-core implementations and persists through `Store`/`SqliteStore`.
 
-use crate::util::{jarr, jbool, ji64, jstr, jstr_list, now_ms, platform};
-use hg_core::download_codec::{normalize_download_codec, normalize_max_concurrent_transcodes};
+use crate::util::{as_i64_value, jarr, jbool, ji64, jstr, jstr_list, now_ms, platform};
+use hg_core::download_codec::{
+    normalize_download_codec, normalize_download_encoder, normalize_max_concurrent_transcodes,
+};
 use hg_core::download_quality::normalize_download_quality;
 use hg_core::proxy::ProxyConfig;
 use hg_core::sqlite_store::SqliteStore;
 use hg_core::store::Store;
+use hg_desktop::shell::ShellService;
 use hg_download::cleanup;
 use hg_download::extras::{
     complete_download_task, complete_published_after_late_cancel, CompletionMode, CompletionRequest,
@@ -19,11 +22,17 @@ use hg_download::parallel::{
     WEB_REFERER, WEB_UA,
 };
 use hg_download::pipeline::{self, FinalizeOptions};
-use hg_download::queue::{load_download_tasks, DownloadQueue, QueueFailure};
+use hg_download::queue::{
+    load_download_tasks, max_post_processing_tasks, DownloadQueue, QueueFailure,
+};
 use hg_media::ffmpeg::{resolve_ffmpeg, ProcessRunner, ResolveOptions, StdProcessRunner};
+use hg_media::group_movie::{self, GroupMovieTools};
 use hg_media::hls::{remux_direct_media_with, remux_hls_with, HlsFetchResponse};
 use hg_media::online_play::needs_mp4_remux;
 use hg_media::source_service::{PlayUrlOptions, SourceService};
+use hg_sources::text_export::{
+    export_series_text, TextExportControl, TextExportOptions, TextExportProgress,
+};
 use hg_sources::transport::GuardedTransport;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -176,6 +185,220 @@ fn task_dir(root: &str, task: &Value, settings: &Value) -> String {
     dir
 }
 
+fn is_digit_id(value: &str, min_len: usize, max_len: usize) -> bool {
+    let trimmed = value.trim();
+    (min_len..=max_len).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_hongguo_series_id(value: &str) -> bool {
+    is_digit_id(value, 6, 30)
+}
+
+pub(crate) fn arg_first_str(args: &Value, camel: &str, snake: &str) -> String {
+    let value = jstr(args, camel);
+    if value.is_empty() {
+        jstr(args, snake)
+    } else {
+        value
+    }
+}
+
+fn kinds_requested(kinds: &Value) -> bool {
+    ["danmaku", "comments", "reviews"]
+        .iter()
+        .any(|key| kinds.get(*key).and_then(Value::as_bool) == Some(true))
+}
+
+fn task_save_path(task: &Value) -> String {
+    let save_path = jstr(task, "savePath");
+    if save_path.is_empty() {
+        jstr(task, "file")
+    } else {
+        save_path
+    }
+}
+
+fn task_matches_episode(task: &Value, sid: &str, vid: &str, vid_index: i64) -> bool {
+    let info = task.get("hongguoInfo");
+    let task_sid = info
+        .and_then(|i| i.get("series_id"))
+        .map(crate::util::value_id)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| jstr(task, "series_id"));
+    if task_sid != sid {
+        return false;
+    }
+    let task_vid = info
+        .and_then(|i| i.get("vid"))
+        .map(crate::util::value_id)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| jstr(task, "vid"));
+    if !vid.is_empty() && !task_vid.is_empty() {
+        return task_vid == vid;
+    }
+    let task_index = info
+        .and_then(|i| i.get("vid_index"))
+        .map(as_i64_value)
+        .unwrap_or_else(|| ji64(task, "vid_index", 0));
+    task_index == vid_index
+}
+
+fn task_blocks_submission(tasks: &[Value], sid: &str, vid: &str, vid_index: i64) -> bool {
+    tasks.iter().any(|task| {
+        task_matches_episode(task, sid, vid, vid_index) && {
+            let status = jstr(task, "status");
+            matches!(status.as_str(), "pending" | "downloading")
+                || (status == "completed" && Path::new(&task_save_path(task)).exists())
+        }
+    })
+}
+
+#[derive(Clone)]
+struct ExportTargetSnapshot {
+    task_id: Option<String>,
+    save_path: String,
+    nas_destination: Option<Value>,
+    directory_identity: Option<Value>,
+    standalone: bool,
+    parent_identity: Option<Value>,
+}
+
+fn remember_export_directory(state: &mut RuntimeState, dir: &str) {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let path = PathBuf::from(trimmed);
+    state
+        .recent_export_dirs
+        .retain(|existing| existing != &path);
+    state.recent_export_dirs.push(path);
+    while state.recent_export_dirs.len() > 50 {
+        state.recent_export_dirs.remove(0);
+    }
+}
+
+fn check_export_target(
+    runtime: &Weak<LiveRuntime>,
+    snapshots: &HashMap<PathBuf, Vec<ExportTargetSnapshot>>,
+    target: &Path,
+) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let Some(snaps) = snapshots.get(&parent) else {
+        return Err("导出文件所在目录已变化，未写入".into());
+    };
+    let Some(rt) = runtime.upgrade() else {
+        return Err("导出文件所在目录已变化，未写入".into());
+    };
+    let tasks = {
+        let state = rt.inner.lock().unwrap_or_else(|p| p.into_inner());
+        state.queue.tasks.clone()
+    };
+    for snap in snaps {
+        if snap.standalone {
+            continue;
+        }
+        let Some(task_id) = snap.task_id.as_deref() else {
+            return Err("导出对应下载任务已删除，未写入".into());
+        };
+        let Some(current) = tasks.iter().find(|task| jstr(task, "id") == task_id) else {
+            return Err("导出对应下载任务已删除，未写入".into());
+        };
+        if task_save_path(current) != snap.save_path {
+            return Err("下载任务已迁移，未写入".into());
+        }
+        if current.get("nasDestination") != snap.nas_destination.as_ref()
+            || current.get("directoryIdentity") != snap.directory_identity.as_ref()
+        {
+            return Err("下载任务保存位置已变化，未写入".into());
+        }
+    }
+    let Some(identity) = snaps[0].parent_identity.as_ref() else {
+        return Err("导出目录身份缺失，未写入".into());
+    };
+    let check_path = parent.join("directory-check");
+    cleanup::validate_directory_identity(identity, &check_path.display().to_string())
+        .map_err(|_| "导出目录身份缺失，未写入".to_string())
+}
+
+fn valid_group_request_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 80
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+}
+
+fn resolve_group_movie_part(
+    tasks: &[Value],
+    sid: &str,
+    part: &Value,
+) -> Result<Option<PathBuf>, String> {
+    let vid = jstr(part, "vid").trim().to_string();
+    let index = part
+        .get("index")
+        .or_else(|| part.get("vid_index"))
+        .map(as_i64_value)
+        .unwrap_or(0);
+    if !is_digit_id(&vid, 1, 30) || index <= 0 {
+        return Err("invalid part".into());
+    }
+    // Only accept local paths that match a recorded, completed download task.
+    let granted_path = part
+        .get("local_path")
+        .or_else(|| part.get("localPath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string);
+    for task in tasks {
+        if jstr(task, "status") != "completed" {
+            continue;
+        }
+        let info = task.get("hongguoInfo");
+        let task_sid = info
+            .and_then(|i| i.get("series_id"))
+            .map(crate::util::value_id)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| jstr(task, "series_id"));
+        if task_sid != sid {
+            continue;
+        }
+        let task_vid = info
+            .and_then(|i| i.get("vid"))
+            .map(crate::util::value_id)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| jstr(task, "vid"));
+        if !task_vid.is_empty() && task_vid != vid {
+            continue;
+        }
+        let task_index = info
+            .and_then(|i| i.get("vid_index"))
+            .map(as_i64_value)
+            .unwrap_or_else(|| ji64(task, "vid_index", 0));
+        if task_index != index {
+            continue;
+        }
+        let save_path = task_save_path(task);
+        if save_path.is_empty() {
+            continue;
+        }
+        if let Some(path) = &granted_path {
+            if path != &save_path {
+                continue;
+            }
+        }
+        let candidate = PathBuf::from(&save_path);
+        if candidate.is_file() {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
 fn record_quality_notice(rt: &LiveRuntime, id: &str, notice: &str) {
     if let Ok(mut state) = rt.inner.lock() {
         if let Some(task) = state.queue.tasks.iter_mut().find(|t| jstr(t, "id") == id) {
@@ -261,6 +484,116 @@ fn play_headers(play_info: &Value) -> Vec<(String, String)> {
     ]
 }
 
+fn zero_tally() -> Value {
+    json!({
+        "ok": 0,
+        "fail": 0,
+        "skipped": 0,
+        "partial": 0,
+        "items": 0,
+        "empty": 0,
+        "unavailable": 0,
+    })
+}
+
+pub struct TextExportSnapshot {
+    pub active: bool,
+    pub status: String,
+    pub done: usize,
+    pub total: usize,
+    pub percent: u8,
+    pub vid_index: Option<i64>,
+    pub ok: u64,
+    pub skipped: u64,
+    pub fail: u64,
+    pub items: u64,
+    pub paused: bool,
+    pub directory: String,
+    pub cancelled: bool,
+    pub failed: bool,
+    pub error: String,
+    pub danmaku: Value,
+    pub comments: Value,
+    pub reviews: Value,
+}
+
+impl Default for TextExportSnapshot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            status: "done".into(),
+            done: 0,
+            total: 0,
+            percent: 0,
+            vid_index: None,
+            ok: 0,
+            skipped: 0,
+            fail: 0,
+            items: 0,
+            paused: false,
+            directory: String::new(),
+            cancelled: false,
+            failed: false,
+            error: String::new(),
+            danmaku: zero_tally(),
+            comments: zero_tally(),
+            reviews: zero_tally(),
+        }
+    }
+}
+
+pub struct ActiveTextExport {
+    pub control: Arc<TextExportControl>,
+    pub snapshot: Mutex<TextExportSnapshot>,
+    pub directory: String,
+}
+
+#[derive(Clone)]
+#[allow(clippy::type_complexity)]
+pub struct TextExportFetchers {
+    pub danmaku: Arc<dyn Fn(&str, &str, bool) -> Value + Send + Sync>,
+    pub comments: Arc<dyn Fn(&str, &str) -> Value + Send + Sync>,
+    pub details: Arc<dyn Fn(&str, usize) -> Value + Send + Sync>,
+}
+
+impl Default for TextExportFetchers {
+    fn default() -> Self {
+        Self {
+            danmaku: Arc::new(|series_id, vid, fresh| {
+                hg_sources::danmaku::fetch_danmaku(&json!({
+                    "seriesId": series_id,
+                    "vid": vid,
+                    "fresh": fresh,
+                }))
+            }),
+            comments: Arc::new(|series_id, vid| {
+                let transport = GuardedTransport::default();
+                hg_sources::public_details::fetch_episode_comments(
+                    &transport,
+                    Some(&json!({
+                        "seriesId": series_id,
+                        "episodeId": vid,
+                        "cursor": Value::Null,
+                        "limit": 30,
+                    })),
+                )
+            }),
+            details: Arc::new(|series_id, limit| {
+                hg_sources::public_details::fetch_public_details(series_id, "", limit, true)
+            }),
+        }
+    }
+}
+
+pub struct GroupMovieEntry {
+    pub dir: PathBuf,
+    pub output: PathBuf,
+    pub clips: Vec<Value>,
+    pub bytes: u64,
+    pub cancel: Arc<AtomicBool>,
+    pub ready: bool,
+}
+
 pub struct RuntimeState {
     pub settings: Value,
     pub queue: DownloadQueue,
@@ -276,6 +609,9 @@ pub struct RuntimeState {
     pub fingerprint_rotations: i64,
     pub source_service: Option<Arc<Mutex<SourceService<GuardedTransport>>>>,
     pub offline: bool,
+    pub active_text_exports: HashMap<String, ActiveTextExport>,
+    pub recent_export_dirs: Vec<PathBuf>,
+    pub text_export_fetchers: TextExportFetchers,
 }
 
 pub struct LiveRuntime {
@@ -284,6 +620,7 @@ pub struct LiveRuntime {
     pub proxy_config: ProxyConfig,
     pub sqlite: Mutex<Option<SqliteStore>>,
     pub semaphore: Arc<Semaphore>,
+    pub group_movies: Mutex<HashMap<String, GroupMovieEntry>>,
 }
 
 impl LiveRuntime {
@@ -320,7 +657,10 @@ impl LiveRuntime {
         }
         let root = jstr(&settings, "root");
         let max_concurrent = ji64(&settings, "max_concurrent", 3).max(1) as usize;
-        let queue = DownloadQueue::new(tasks, max_concurrent, settings.clone(), &root);
+        let mut queue = DownloadQueue::new(tasks, max_concurrent, settings.clone(), &root);
+        let max_transcode =
+            normalize_max_concurrent_transcodes(settings.get("max_concurrent_transcode"));
+        queue.set_max_concurrent_transcode(max_transcode.max(1) as usize);
         let sqlite = SqliteStore::open(&data_dir, None).ok();
         let offline = std::env::var("HG_GUI_OFFLINE").ok().as_deref() == Some("1");
         let source_service = if offline {
@@ -347,10 +687,14 @@ impl LiveRuntime {
                 fingerprint_rotations: 0,
                 source_service,
                 offline,
+                active_text_exports: HashMap::new(),
+                recent_export_dirs: Vec::new(),
+                text_export_fetchers: TextExportFetchers::default(),
             }),
             proxy_config,
             sqlite: Mutex::new(sqlite),
             semaphore: Semaphore::new(8),
+            group_movies: Mutex::new(HashMap::new()),
         });
         // Background scheduler for due retries and queue pumping; exits when runtime drops.
         let weak: Weak<LiveRuntime> = Arc::downgrade(&runtime);
@@ -464,6 +808,720 @@ impl LiveRuntime {
         self.snapshot_settings()
     }
 
+    pub(crate) fn sync_queue_settings(&self, settings: &Value) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.queue.settings = settings.clone();
+            let root = jstr(settings, "root");
+            if !root.is_empty() {
+                state.queue.root = root;
+            }
+            state.queue.max_concurrent = ji64(settings, "max_concurrent", 3).clamp(1, 10) as usize;
+            let max_transcode =
+                normalize_max_concurrent_transcodes(settings.get("max_concurrent_transcode"));
+            state
+                .queue
+                .set_max_concurrent_transcode(max_transcode.max(1) as usize);
+        }
+    }
+
+    pub fn cancel_active_text_exports(&self) {
+        let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        for entry in state.active_text_exports.values() {
+            let mut snap = entry.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            if snap.active && !snap.cancelled && !entry.control.is_cancelled() {
+                entry.control.cancel();
+                snap.paused = false;
+                snap.cancelled = true;
+                snap.status = "cancelled".into();
+            }
+        }
+    }
+
+    pub fn validate_export_folder_path(
+        &self,
+        dir_path: &str,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        let (root, recent) = {
+            let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let root = {
+                let value = jstr(&state.settings, "root");
+                if value.trim().is_empty() {
+                    default_download_root(&self.data_dir)
+                } else {
+                    value
+                }
+            };
+            (root, state.recent_export_dirs.clone())
+        };
+        let media_root = PathBuf::from(root);
+        let resolved = hg_desktop::shell::validate_export_folder(dir_path, &media_root, &recent)?;
+        Ok((resolved, media_root))
+    }
+
+    pub fn open_export_folder_with_shell(&self, dir_path: &str, shell: &ShellService) -> Value {
+        match self.validate_export_folder_path(dir_path) {
+            Ok((resolved, _)) => {
+                let target = resolved.display().to_string();
+                match shell.backend().open_path(&target) {
+                    Ok(()) => json!({"success": true, "directory": target}),
+                    Err(error) => json!({"success": false, "error": error}),
+                }
+            }
+            Err(error) => json!({"success": false, "error": error}),
+        }
+    }
+
+    fn series_registry_entry(&self, sid: &str) -> Option<Value> {
+        let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .registry
+            .iter()
+            .find(|entry| jstr(entry, "series_id") == sid)
+            .cloned()
+    }
+
+    fn maybe_schedule_export(
+        self: &Arc<Self>,
+        args: &Value,
+        sid: &str,
+        title: &str,
+        episodes: &[Value],
+        allow_without_tasks: bool,
+    ) -> Result<Option<String>, String> {
+        let Some(export) = args.get("export") else {
+            return Ok(None);
+        };
+        if export.is_null() || export.as_bool() == Some(false) {
+            return Ok(None);
+        }
+        let kinds = hg_core::settings::normalize_text_export_kinds(Some(export));
+        if !kinds_requested(&kinds) {
+            return Ok(None);
+        }
+        let request_id = args
+            .get("requestId")
+            .or_else(|| args.get("request_id"))
+            .and_then(Value::as_str);
+        self.schedule_text_export(
+            sid,
+            title,
+            episodes,
+            &kinds,
+            request_id,
+            allow_without_tasks,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn export_destinations(
+        self: &Arc<Self>,
+        sid: &str,
+        clean_title: &str,
+        episodes: &[Value],
+        allow_without_tasks: bool,
+    ) -> Result<
+        (
+            Vec<Value>,
+            String,
+            HashMap<PathBuf, Vec<ExportTargetSnapshot>>,
+        ),
+        String,
+    > {
+        let (settings, root, tasks) = {
+            let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let root = {
+                let value = jstr(&state.settings, "root");
+                if value.trim().is_empty() {
+                    default_download_root(&self.data_dir)
+                } else {
+                    value
+                }
+            };
+            (state.settings.clone(), root, state.queue.tasks.clone())
+        };
+        let mut fallback: Option<(String, Option<Value>)> = None;
+        let mut destinations = Vec::with_capacity(episodes.len());
+        let mut snapshots: HashMap<PathBuf, Vec<ExportTargetSnapshot>> = HashMap::new();
+        for ep in episodes {
+            let vid = jstr(ep, "vid");
+            let vid_index = ji64(ep, "vid_index", 0);
+            let task = tasks
+                .iter()
+                .find(|task| task_matches_episode(task, sid, &vid, vid_index))
+                .cloned();
+            let mut save_path = task.as_ref().map(task_save_path).unwrap_or_default();
+            let mut standalone = false;
+            let mut directory_identity = task
+                .as_ref()
+                .and_then(|task| task.get("directoryIdentity").cloned())
+                .filter(Value::is_object);
+            if save_path.trim().is_empty() {
+                if !allow_without_tasks {
+                    return Err("找不到分集下载路径，请重新提交".into());
+                }
+                let (dir, identity) = match &fallback {
+                    Some(pair) => pair.clone(),
+                    None => {
+                        let dir = cleanup::series_download_dir(&root, sid, clean_title);
+                        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+                        let identity = cleanup::read_directory_identity(Path::new(&dir))
+                            .ok()
+                            .map(|identity| identity.to_json());
+                        fallback = Some((dir.clone(), identity.clone()));
+                        (dir, identity)
+                    }
+                };
+                let filename = cleanup::unique_episode_filename(
+                    &settings,
+                    clean_title,
+                    vid_index,
+                    &jstr(ep, "title"),
+                );
+                save_path = Path::new(&dir).join(&filename).display().to_string();
+                standalone = true;
+                directory_identity = identity;
+            }
+            let parent = Path::new(&save_path)
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let parent_identity = directory_identity.clone().or_else(|| {
+                cleanup::read_directory_identity(&parent)
+                    .ok()
+                    .map(|identity| identity.to_json())
+            });
+            let mut dest = ep.clone();
+            if !dest.is_object() {
+                dest = json!({});
+            }
+            dest["savePath"] = json!(save_path);
+            if jstr(&dest, "vid").is_empty() {
+                dest["vid"] = json!(vid);
+            }
+            if dest.get("vid_index").is_none() {
+                dest["vid_index"] = json!(vid_index);
+            }
+            destinations.push(dest);
+            snapshots
+                .entry(parent)
+                .or_default()
+                .push(ExportTargetSnapshot {
+                    task_id: task
+                        .as_ref()
+                        .map(|task| jstr(task, "id"))
+                        .filter(|id| !id.is_empty()),
+                    save_path,
+                    nas_destination: task
+                        .as_ref()
+                        .and_then(|task| task.get("nasDestination").cloned()),
+                    directory_identity: task
+                        .as_ref()
+                        .and_then(|task| task.get("directoryIdentity").cloned()),
+                    standalone,
+                    parent_identity,
+                });
+        }
+        let export_directory = destinations
+            .first()
+            .map(|dest| {
+                let save_path = jstr(dest, "savePath");
+                Path::new(&save_path)
+                    .parent()
+                    .map(|parent| parent.display().to_string())
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        Ok((destinations, export_directory, snapshots))
+    }
+
+    pub fn schedule_text_export(
+        self: &Arc<Self>,
+        series_id: &str,
+        series_title: &str,
+        episodes: &[Value],
+        kinds: &Value,
+        request_id: Option<&str>,
+        allow_without_tasks: bool,
+    ) -> Result<Option<String>, String> {
+        let sid = series_id.trim();
+        if !is_hongguo_series_id(sid) || !kinds_requested(kinds) || episodes.is_empty() {
+            return Ok(None);
+        }
+        let display_title = {
+            let trimmed = series_title.trim();
+            if trimmed.is_empty() {
+                "红果短剧".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let clean_title = {
+            let sanitized = hg_core::naming::sanitize_folder_name(&display_title);
+            if sanitized.is_empty() {
+                "红果短剧".to_string()
+            } else {
+                sanitized
+            }
+        };
+        let (destinations, export_directory, snapshots) =
+            self.export_destinations(sid, &clean_title, episodes, allow_without_tasks)?;
+        let requested_id = request_id
+            .map(str::trim)
+            .filter(|value| {
+                !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+            })
+            .map(ToString::to_string);
+        let (id, control) = {
+            let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if state.active_text_exports.len() >= 32 {
+                let finished: Vec<String> = state
+                    .active_text_exports
+                    .iter()
+                    .filter_map(|(key, entry)| {
+                        let active = entry
+                            .snapshot
+                            .lock()
+                            .map(|snapshot| snapshot.active)
+                            .unwrap_or(false);
+                        (!active).then(|| key.clone())
+                    })
+                    .collect();
+                for key in finished {
+                    state.active_text_exports.remove(&key);
+                }
+            }
+            let active_exists = requested_id
+                .as_deref()
+                .and_then(|requested| state.active_text_exports.get(requested))
+                .map(|entry| {
+                    entry
+                        .snapshot
+                        .lock()
+                        .map(|snapshot| snapshot.active)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            let id = match requested_id {
+                Some(requested) if !active_exists => requested,
+                _ => hg_core::download_temp::uuid_v4(),
+            };
+            let control = TextExportControl::new();
+            let snapshot = TextExportSnapshot {
+                active: true,
+                status: "running".into(),
+                total: destinations.len(),
+                directory: export_directory.clone(),
+                ..Default::default()
+            };
+            state.active_text_exports.insert(
+                id.clone(),
+                ActiveTextExport {
+                    control: control.clone(),
+                    snapshot: Mutex::new(snapshot),
+                    directory: export_directory.clone(),
+                },
+            );
+            remember_export_directory(&mut state, &export_directory);
+            (id, control)
+        };
+        let fetchers = {
+            let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            state.text_export_fetchers.clone()
+        };
+        let reviews_path = Path::new(&export_directory)
+            .join(format!("{clean_title}.reviews.json"))
+            .display()
+            .to_string();
+        let rt = Arc::clone(self);
+        let worker_id = id.clone();
+        let worker_sid = sid.to_string();
+        let worker_title = display_title;
+        let worker_kinds = kinds.clone();
+        let worker_control = control;
+        let spawned = std::thread::Builder::new()
+            .name(format!("hg-text-export-{worker_id}"))
+            .spawn(move || {
+                let rt_progress = Arc::clone(&rt);
+                let progress_id = worker_id.clone();
+                let rt_check = Arc::downgrade(&rt);
+                let check_snapshots = snapshots;
+                let danmaku = fetchers.danmaku;
+                let comments = fetchers.comments;
+                let details = fetchers.details;
+                let options = TextExportOptions {
+                    series_id: worker_sid,
+                    series_title: worker_title,
+                    episodes: destinations,
+                    kinds: worker_kinds,
+                    reviews_path: Some(reviews_path),
+                    reviews_limit: 1000,
+                    check: Some(Box::new(move |path| {
+                        check_export_target(&rt_check, &check_snapshots, path)
+                    })),
+                    fetch_danmaku: Box::new(move |series_id, vid, fresh| {
+                        danmaku(series_id, vid, fresh)
+                    }),
+                    fetch_comments: Box::new(move |series_id, vid| comments(series_id, vid)),
+                    fetch_details: Box::new(move |series_id, limit| details(series_id, limit)),
+                    now_ms: now_ms().max(0) as u64,
+                    on_progress: Some(Box::new(move |progress| {
+                        rt_progress.update_text_export_progress(&progress_id, progress);
+                    })),
+                    control: Some(worker_control),
+                };
+                let result = export_series_text(options);
+                rt.finish_text_export(&worker_id, &result);
+            });
+        if spawned.is_err() {
+            if let Ok(mut state) = self.inner.lock() {
+                if let Some(entry) = state.active_text_exports.get_mut(&id) {
+                    if let Ok(mut snap) = entry.snapshot.lock() {
+                        snap.active = false;
+                        snap.status = "error".into();
+                        snap.failed = true;
+                        snap.error = "无法创建导出线程".into();
+                    }
+                }
+            }
+            return Err("无法创建导出线程".into());
+        }
+        Ok(Some(id))
+    }
+
+    fn update_text_export_progress(&self, id: &str, progress: TextExportProgress) {
+        let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = state.active_text_exports.get(id) else {
+            return;
+        };
+        {
+            let mut snap = entry.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            snap.done = progress.done;
+            snap.total = progress.total;
+            snap.percent = progress.percent;
+            snap.vid_index = progress.vid_index;
+            snap.ok = progress.ok;
+            snap.skipped = progress.skipped;
+            snap.fail = progress.fail;
+            snap.items = progress.items;
+            snap.paused = progress.paused || entry.control.is_paused();
+            if snap.active && !snap.cancelled && !snap.failed {
+                snap.status = if snap.paused { "paused" } else { "running" }.into();
+            }
+        }
+    }
+
+    fn finish_text_export(&self, id: &str, result: &hg_sources::text_export::ExportResult) {
+        let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = state.active_text_exports.get(id) else {
+            return;
+        };
+        let cancelled = result.cancelled || entry.control.is_cancelled();
+        {
+            let mut snap = entry.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            snap.active = false;
+            snap.paused = false;
+            snap.cancelled = cancelled;
+            snap.failed = false;
+            snap.error.clear();
+            snap.danmaku = serde_json::to_value(&result.danmaku).unwrap_or_else(|_| zero_tally());
+            snap.comments = serde_json::to_value(&result.comments).unwrap_or_else(|_| zero_tally());
+            snap.reviews = serde_json::to_value(&result.reviews).unwrap_or_else(|_| zero_tally());
+            if cancelled {
+                snap.status = "cancelled".into();
+            } else {
+                snap.status = "done".into();
+                snap.percent = 100;
+                if snap.total > 0 {
+                    snap.done = snap.total;
+                }
+            }
+        }
+    }
+
+    pub fn text_export_status(&self, request_id: &str) -> Value {
+        let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = state.active_text_exports.get(request_id) else {
+            return json!({
+                "success": false,
+                "error": "未找到弹幕导出任务",
+                "active": false,
+                "status": "error",
+            });
+        };
+        let snap = entry.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+        let control_cancelled = entry.control.is_cancelled();
+        let paused = entry.control.is_paused() || snap.paused;
+        let cancelled = snap.cancelled || control_cancelled;
+        let status = if cancelled {
+            "cancelled"
+        } else if snap.failed || snap.status == "error" {
+            "error"
+        } else if snap.active {
+            if paused {
+                "paused"
+            } else {
+                "running"
+            }
+        } else if snap.status == "done" {
+            "done"
+        } else {
+            snap.status.as_str()
+        };
+        json!({
+            "success": true,
+            "active": snap.active,
+            "status": status,
+            "done": snap.done,
+            "total": snap.total,
+            "percent": snap.percent,
+            "vidIndex": snap.vid_index,
+            "ok": snap.ok,
+            "skipped": snap.skipped,
+            "fail": snap.fail,
+            "items": snap.items,
+            "paused": paused,
+            "directory": entry.directory,
+            "cancelled": cancelled,
+            "failed": snap.failed,
+            "error": snap.error,
+            "danmaku": snap.danmaku,
+            "comments": snap.comments,
+            "reviews": snap.reviews,
+        })
+    }
+
+    pub fn pause_text_export(&self, request_id: &str) -> Value {
+        let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = state.active_text_exports.get(request_id) else {
+            return json!({"success": false, "error": "当前没有进行中的弹幕导出任务"});
+        };
+        let mut snap = entry.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+        if !snap.active || snap.cancelled || snap.failed || entry.control.is_cancelled() {
+            return json!({"success": false, "error": "当前没有进行中的弹幕导出任务"});
+        }
+        if !entry.control.is_paused() && !entry.control.pause() {
+            return json!({"success": false, "error": "当前没有进行中的弹幕导出任务"});
+        }
+        snap.paused = true;
+        snap.status = "paused".into();
+        json!({"success": true, "paused": true})
+    }
+
+    pub fn resume_text_export(&self, request_id: &str) -> Value {
+        let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = state.active_text_exports.get(request_id) else {
+            return json!({"success": false, "error": "当前没有可继续的弹幕导出任务"});
+        };
+        let mut snap = entry.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+        if !snap.active || snap.cancelled || snap.failed || entry.control.is_cancelled() {
+            return json!({"success": false, "error": "当前没有可继续的弹幕导出任务"});
+        }
+        if entry.control.is_paused() {
+            entry.control.resume();
+        }
+        snap.paused = entry.control.is_paused();
+        snap.status = if snap.paused { "paused" } else { "running" }.into();
+        json!({"success": true, "paused": snap.paused})
+    }
+
+    pub fn cancel_text_export(&self, request_id: &str) -> Value {
+        let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = state.active_text_exports.get(request_id) else {
+            return json!({"success": false, "error": "当前没有可取消的弹幕导出任务"});
+        };
+        let mut snap = entry.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+        if !snap.active || snap.cancelled || snap.failed || entry.control.is_cancelled() {
+            return json!({"success": false, "error": "当前没有可取消的弹幕导出任务"});
+        }
+        entry.control.cancel();
+        snap.paused = false;
+        snap.cancelled = true;
+        snap.status = "cancelled".into();
+        json!({"success": true, "cancelled": true})
+    }
+
+    fn discard_group_entry(&self, id: &str) {
+        let taken = self
+            .group_movies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+        if let Some(entry) = taken {
+            entry.cancel.store(true, Ordering::SeqCst);
+            if !entry.dir.as_os_str().is_empty() {
+                let _ = std::fs::remove_dir_all(&entry.dir);
+            }
+        }
+    }
+
+    pub fn prepare_group_movie(self: &Arc<Self>, args: &Value) -> Value {
+        let request_id = arg_first_str(args, "requestId", "request_id");
+        let series_id = arg_first_str(args, "seriesId", "series_id");
+        let parts = args
+            .get("parts")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if !valid_group_request_id(&request_id)
+            || series_id.is_empty()
+            || series_id.len() > 64
+            || !series_id.bytes().all(|byte| byte.is_ascii_digit())
+            || !(2..=24).contains(&parts.len())
+        {
+            return json!({"success": false, "cancelled": false, "error": "合集参数无效"});
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut movies = self.group_movies.lock().unwrap_or_else(|p| p.into_inner());
+            if movies.contains_key(&request_id)
+                || movies.len() >= 3
+                || movies.values().any(|entry| !entry.ready)
+            {
+                return json!({"success": false, "cancelled": false, "error": "当前正在准备其他合集"});
+            }
+            movies.insert(
+                request_id.clone(),
+                GroupMovieEntry {
+                    dir: PathBuf::new(),
+                    output: PathBuf::new(),
+                    clips: Vec::new(),
+                    bytes: 0,
+                    cancel: cancel.clone(),
+                    ready: false,
+                },
+            );
+        }
+        let tasks = self.snapshot_tasks();
+        let mut files = Vec::new();
+        let mut meta: Vec<(i64, String)> = Vec::new();
+        for part in &parts {
+            match resolve_group_movie_part(&tasks, &series_id, part) {
+                Err(_) => {
+                    self.discard_group_entry(&request_id);
+                    return json!({"success": false, "cancelled": false, "error": "合集分集信息无效"});
+                }
+                Ok(None) => {
+                    self.discard_group_entry(&request_id);
+                    return json!({"success": false, "waiting": true});
+                }
+                Ok(Some(path)) => {
+                    let index = part
+                        .get("index")
+                        .or_else(|| part.get("vid_index"))
+                        .map(as_i64_value)
+                        .unwrap_or(0);
+                    files.push(path);
+                    meta.push((index, jstr(part, "vid")));
+                }
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "hongguo-group-{}",
+            hg_core::download_temp::uuid_v4()
+        ));
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.discard_group_entry(&request_id);
+            return json!({"success": false, "cancelled": false, "error": err.to_string()});
+        }
+        {
+            let mut movies = self.group_movies.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = movies.get_mut(&request_id) {
+                entry.dir = dir.clone();
+            } else {
+                let _ = std::fs::remove_dir_all(&dir);
+                return json!({"success": false, "cancelled": true});
+            }
+        }
+        let tools = GroupMovieTools {
+            ffmpeg: ffmpeg_tool("ffmpeg"),
+            probe: ffmpeg_tool("ffprobe"),
+        };
+        let result = group_movie::build_movie(&files, &dir, &tools, Some(cancel.clone()));
+        match result {
+            Ok(built) => {
+                if cancel.load(Ordering::SeqCst) {
+                    self.discard_group_entry(&request_id);
+                    return json!({"success": false, "cancelled": true});
+                }
+                let bytes = std::fs::metadata(&built.output)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+                let clips: Vec<Value> = built
+                    .clips
+                    .iter()
+                    .zip(meta.iter())
+                    .map(|(clip, (index, vid))| {
+                        json!({
+                            "start": clip.start,
+                            "duration": clip.duration,
+                            "index": index,
+                            "vid": vid,
+                        })
+                    })
+                    .collect();
+                let output = built.output.clone();
+                let mut registered = true;
+                {
+                    let mut movies = self.group_movies.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(entry) = movies.get_mut(&request_id) {
+                        entry.output = output.clone();
+                        entry.clips = clips.clone();
+                        entry.bytes = bytes;
+                        entry.ready = true;
+                    } else {
+                        registered = false;
+                    }
+                }
+                if !registered {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return json!({"success": false, "cancelled": true});
+                }
+                json!({
+                    "success": true,
+                    "url": output.display().to_string(),
+                    "clips": clips,
+                })
+            }
+            Err(err) => {
+                let cancelled = cancel.load(Ordering::SeqCst);
+                self.discard_group_entry(&request_id);
+                json!({"success": false, "cancelled": cancelled, "error": err})
+            }
+        }
+    }
+
+    pub fn release_group_movie(&self, id: &str) -> Value {
+        let taken = self
+            .group_movies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+        let Some(entry) = taken else {
+            return json!({"success": true, "freed": 0});
+        };
+        entry.cancel.store(true, Ordering::SeqCst);
+        if !entry.dir.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&entry.dir);
+        }
+        json!({"success": true, "freed": entry.bytes})
+    }
+
+    pub fn clear_group_movies(&self) -> u64 {
+        let entries: Vec<GroupMovieEntry> = {
+            let mut movies = self.group_movies.lock().unwrap_or_else(|p| p.into_inner());
+            movies.drain().map(|(_, entry)| entry).collect()
+        };
+        let mut freed = 0u64;
+        for entry in entries {
+            entry.cancel.store(true, Ordering::SeqCst);
+            if !entry.dir.as_os_str().is_empty() {
+                let _ = std::fs::remove_dir_all(&entry.dir);
+            }
+            freed = freed.saturating_add(entry.bytes);
+        }
+        freed
+    }
+
     pub fn tick(self: &Arc<Self>) {
         let now = now_ms();
         {
@@ -506,6 +1564,11 @@ impl LiveRuntime {
             }
             state.queue.max_concurrent =
                 ji64(&state.settings, "max_concurrent", 3).clamp(1, 10) as usize;
+            let max_transcode =
+                normalize_max_concurrent_transcodes(state.settings.get("max_concurrent_transcode"));
+            state
+                .queue
+                .set_max_concurrent_transcode(max_transcode.max(1) as usize);
             state.queue.enqueue_pending_tasks();
             let tasks = state.queue.pump(now);
             tasks
@@ -818,6 +1881,9 @@ impl LiveRuntime {
                 .or_else(|| settings.get("download_codec").and_then(Value::as_str)),
         )
         .unwrap_or_else(|_| "h264".into());
+        let download_encoder =
+            normalize_download_encoder(settings.get("download_encoder").and_then(Value::as_str))
+                .unwrap_or_else(|_| "auto".into());
         let numeric = !vid.is_empty() && vid.len() <= 30 && vid.bytes().all(|b| b.is_ascii_digit());
         let allow_lower =
             quality != "auto" && numeric && jbool(&settings, "download_allow_lower_quality", true);
@@ -1129,6 +2195,7 @@ impl LiveRuntime {
                 content_key: key_opt,
                 duration: duration_expected,
                 fast_conversion: jbool(&settings, "fast_conversion", false),
+                download_encoder: Some(download_encoder.clone()),
                 max_bytes: 8.0 * 1024.0 * 1024.0 * 1024.0,
                 cancel: Some(cancel.clone()),
                 runner: &runner,
@@ -1159,6 +2226,7 @@ impl LiveRuntime {
             strict_quality: false,
             expected_duration: duration_expected,
             fast_conversion: jbool(&settings, "fast_conversion", false),
+            download_encoder: Some(download_encoder.clone()),
             ffmpeg: Some(&ffmpeg),
             ffprobe: Some(&ffprobe),
             runner: &runner,
@@ -1700,6 +2768,13 @@ impl LiveRuntime {
                 let max_concurrent_transcode = normalize_max_concurrent_transcodes(
                     state.settings.get("max_concurrent_transcode"),
                 );
+                let download_encoder = normalize_download_encoder(
+                    state
+                        .settings
+                        .get("download_encoder")
+                        .and_then(Value::as_str),
+                )
+                .unwrap_or_else(|_| "auto".into());
                 json!({
                     "success": true,
                     "active": state.queue.active,
@@ -1708,6 +2783,8 @@ impl LiveRuntime {
                     "failed": failed,
                     "maxConcurrent": state.queue.max_concurrent,
                     "maxConcurrentTranscode": max_concurrent_transcode,
+                    "maxPostProcessing": max_post_processing_tasks(max_concurrent_transcode.max(1) as usize),
+                    "downloadEncoder": download_encoder,
                     "pendingCount": active + queued,
                     "postProcessing": state.queue.active_post,
                     "cooldownUntil": if state.queue.cooldown_until > now_ms() { state.queue.cooldown_until } else { 0 },
@@ -1792,6 +2869,316 @@ impl LiveRuntime {
                     Ok(count) => json!({"success": true, "count": count}),
                     Err(err) => json!({"success": false, "error": err}),
                 }
+            }
+            "export_danmaku_only" => {
+                let sid = arg_first_str(args, "seriesId", "series_id")
+                    .trim()
+                    .to_string();
+                if !is_hongguo_series_id(&sid) {
+                    return json!({"success": false, "error": "仅红果来源支持单独下载弹幕"});
+                }
+                let entry = self.series_registry_entry(&sid);
+                let title = {
+                    let given = arg_first_str(args, "seriesTitle", "series_title");
+                    let from_entry = entry
+                        .as_ref()
+                        .map(|value| jstr(value, "series_title"))
+                        .unwrap_or_default();
+                    let value = if !given.trim().is_empty() {
+                        given.trim().to_string()
+                    } else if !from_entry.trim().is_empty() {
+                        from_entry.trim().to_string()
+                    } else {
+                        "红果短剧".to_string()
+                    };
+                    if value.is_empty() {
+                        "红果短剧".to_string()
+                    } else {
+                        value
+                    }
+                };
+                let entry_episodes = entry
+                    .as_ref()
+                    .map(|value| jarr(value, "episodes"))
+                    .unwrap_or_default();
+                let mut target_episodes: Vec<Value> = Vec::new();
+                if let Some(indexes) = args.get("vidIndexes").and_then(Value::as_array) {
+                    if !indexes.is_empty() {
+                        if entry_episodes.is_empty() {
+                            return json!({"success": false, "error": "未找到该剧档案，请先打开剧集"});
+                        }
+                        let wanted: HashSet<i64> = indexes
+                            .iter()
+                            .map(as_i64_value)
+                            .filter(|index| *index >= 1)
+                            .collect();
+                        target_episodes = entry_episodes
+                            .iter()
+                            .filter(|ep| {
+                                !jbool(ep, "locked", false)
+                                    && wanted.contains(&ji64(ep, "vid_index", 0))
+                            })
+                            .cloned()
+                            .collect();
+                    }
+                } else if let Some(raw_episodes) = args.get("episodes").and_then(Value::as_array) {
+                    let mut seen: HashSet<String> = HashSet::new();
+                    for raw in raw_episodes {
+                        if !raw.is_object() || jbool(raw, "locked", false) {
+                            continue;
+                        }
+                        let vid = jstr(raw, "vid").trim().to_string();
+                        let vid_index = raw.get("vid_index").map(as_i64_value).unwrap_or(0);
+                        if !is_digit_id(&vid, 1, 30) || vid_index < 1 || seen.contains(&vid) {
+                            continue;
+                        }
+                        seen.insert(vid.clone());
+                        let known = entry_episodes
+                            .iter()
+                            .find(|ep| jstr(ep, "vid") == vid)
+                            .cloned();
+                        match known {
+                            Some(ep) => target_episodes.push(ep),
+                            None => target_episodes.push(json!({
+                                "vid": vid,
+                                "vid_index": vid_index,
+                                "title": jstr(raw, "title"),
+                            })),
+                        }
+                    }
+                } else if !entry_episodes.is_empty() {
+                    target_episodes = entry_episodes
+                        .iter()
+                        .filter(|ep| !jbool(ep, "locked", false))
+                        .cloned()
+                        .collect();
+                }
+                if target_episodes.is_empty() {
+                    return json!({"success": false, "error": "没有可下载弹幕的分集"});
+                }
+                let kinds = json!({"danmaku": true, "comments": false, "reviews": false});
+                let request_id = args
+                    .get("requestId")
+                    .or_else(|| args.get("request_id"))
+                    .and_then(Value::as_str);
+                match self.schedule_text_export(
+                    &sid,
+                    &title,
+                    &target_episodes,
+                    &kinds,
+                    request_id,
+                    true,
+                ) {
+                    Ok(Some(id)) => json!({
+                        "success": true,
+                        "count": target_episodes.len(),
+                        "exportRequested": true,
+                        "requestId": id,
+                    }),
+                    Ok(None) => json!({"success": false, "error": "没有可下载弹幕的分集"}),
+                    Err(err) => json!({"success": false, "error": err}),
+                }
+            }
+            "text_export_status" => {
+                let id = arg_first_str(args, "requestId", "request_id");
+                self.text_export_status(&id)
+            }
+            "pause_text_export" => {
+                let id = arg_first_str(args, "requestId", "request_id");
+                self.pause_text_export(&id)
+            }
+            "resume_text_export" => {
+                let id = arg_first_str(args, "requestId", "request_id");
+                self.resume_text_export(&id)
+            }
+            "cancel_text_export" => {
+                let id = arg_first_str(args, "requestId", "request_id");
+                self.cancel_text_export(&id)
+            }
+            "open_export_folder" => {
+                let dir_path = arg_first_str(args, "dirPath", "dir_path");
+                let shell = ShellService::new(Arc::new(
+                    hg_desktop::shell::CommandShellBackend::current_platform(),
+                ));
+                self.open_export_folder_with_shell(&dir_path, &shell)
+            }
+            "download_single" => {
+                let sid = arg_first_str(args, "seriesId", "series_id");
+                let vid_index = args
+                    .get("vidIndex")
+                    .or_else(|| args.get("vid_index"))
+                    .map(as_i64_value)
+                    .unwrap_or(0);
+                let quality = {
+                    let value = arg_first_str(args, "quality", "quality");
+                    if value.trim().is_empty() {
+                        "auto".to_string()
+                    } else {
+                        value
+                    }
+                };
+                let Some(entry) = self.series_registry_entry(&sid) else {
+                    return json!({"success": false, "error": "未找到该剧档案，请先解析一次"});
+                };
+                let episodes = jarr(&entry, "episodes");
+                let Some(episode) = episodes
+                    .iter()
+                    .find(|ep| ji64(ep, "vid_index", 0) == vid_index)
+                    .cloned()
+                else {
+                    return json!({"success": false, "error": "未找到该集"});
+                };
+                let title = jstr(&entry, "series_title");
+                let cover = jstr(&entry, "cover");
+                let mut submit_episode = episode.clone();
+                if let Some(obj) = submit_episode.as_object_mut() {
+                    obj.insert("cover".into(), json!(cover));
+                }
+                let count =
+                    match self.submit_episodes(&[submit_episode], &sid, &title, &cover, &quality) {
+                        Ok(count) => count,
+                        Err(err) => return json!({"success": false, "error": err}),
+                    };
+                let mut out = json!({"success": true, "count": count});
+                match self.maybe_schedule_export(args, &sid, &title, &[episode], false) {
+                    Ok(Some(id)) => {
+                        out["exportRequested"] = json!(true);
+                        out["requestId"] = json!(id);
+                    }
+                    Ok(None) => {}
+                    Err(err) => out["exportError"] = json!(err),
+                }
+                out
+            }
+            "download_following" => {
+                let sid = arg_first_str(args, "seriesId", "series_id");
+                let vid_index = args
+                    .get("vidIndex")
+                    .or_else(|| args.get("vid_index"))
+                    .map(as_i64_value)
+                    .unwrap_or(0);
+                if vid_index < 1 {
+                    return json!({"success": false, "error": "起始集数无效"});
+                }
+                let quality = {
+                    let value = arg_first_str(args, "quality", "quality");
+                    if value.trim().is_empty() {
+                        "auto".to_string()
+                    } else {
+                        value
+                    }
+                };
+                let Some(entry) = self.series_registry_entry(&sid) else {
+                    return json!({"success": false, "error": "未找到起始分集，请重新打开剧集"});
+                };
+                let all_episodes = jarr(&entry, "episodes");
+                if !all_episodes
+                    .iter()
+                    .any(|ep| ji64(ep, "vid_index", 0) == vid_index)
+                {
+                    return json!({"success": false, "error": "未找到起始分集，请重新打开剧集"});
+                }
+                let title = jstr(&entry, "series_title");
+                let cover = jstr(&entry, "cover");
+                let tasks = self.snapshot_tasks();
+                let episodes: Vec<Value> = all_episodes
+                    .iter()
+                    .filter(|ep| {
+                        let index = ji64(ep, "vid_index", 0);
+                        index >= vid_index
+                            && !jbool(ep, "locked", false)
+                            && !task_blocks_submission(&tasks, &sid, &jstr(ep, "vid"), index)
+                    })
+                    .cloned()
+                    .collect();
+                let count = if episodes.is_empty() {
+                    0
+                } else {
+                    match self.submit_episodes(&episodes, &sid, &title, &cover, &quality) {
+                        Ok(count) => count,
+                        Err(err) => return json!({"success": false, "error": err}),
+                    }
+                };
+                let export_episodes: Vec<Value> = all_episodes
+                    .iter()
+                    .filter(|ep| {
+                        ji64(ep, "vid_index", 0) >= vid_index && !jbool(ep, "locked", false)
+                    })
+                    .cloned()
+                    .collect();
+                let mut out = json!({"success": true, "count": count});
+                match self.maybe_schedule_export(args, &sid, &title, &export_episodes, true) {
+                    Ok(Some(id)) => {
+                        out["exportRequested"] = json!(true);
+                        out["requestId"] = json!(id);
+                    }
+                    Ok(None) => {}
+                    Err(err) => out["exportError"] = json!(err),
+                }
+                out
+            }
+            "download_batch" => {
+                let sid = arg_first_str(args, "seriesId", "series_id");
+                let title = arg_first_str(args, "seriesTitle", "series_title");
+                let raw_episodes = jarr(args, "episodes");
+                if raw_episodes.is_empty() {
+                    return json!({"success": false, "error": "未选择集数"});
+                }
+                let mut episodes: Vec<Value> = Vec::new();
+                if raw_episodes
+                    .iter()
+                    .all(|value| value.is_number() || value.is_string())
+                {
+                    let detail = self.pending_detail_for(&sid);
+                    let list = detail
+                        .as_ref()
+                        .map(|entry| jarr(entry, "episodes"))
+                        .unwrap_or_default();
+                    for value in raw_episodes {
+                        let index = as_i64_value(&value);
+                        if let Some(episode) = list
+                            .iter()
+                            .find(|ep| ji64(ep, "vid_index", 0) == index)
+                            .cloned()
+                        {
+                            episodes.push(episode);
+                        } else {
+                            return json!({"success": false, "error": format!("未找到第 {index} 集分集信息，请重新打开剧集")});
+                        }
+                    }
+                } else {
+                    episodes = raw_episodes;
+                }
+                let cover = arg_first_str(args, "cover", "cover");
+                let quality = {
+                    let value = arg_first_str(args, "quality", "quality");
+                    if value.trim().is_empty() {
+                        "auto".to_string()
+                    } else {
+                        value
+                    }
+                };
+                let count = match self.submit_episodes(&episodes, &sid, &title, &cover, &quality) {
+                    Ok(count) => count,
+                    Err(err) => return json!({"success": false, "error": err}),
+                };
+                let requested = episodes.len();
+                let export_episodes = episodes.clone();
+                let mut out = json!({
+                    "success": true,
+                    "count": count,
+                    "requested": requested,
+                    "exportRequested": false,
+                });
+                match self.maybe_schedule_export(args, &sid, &title, &export_episodes, false) {
+                    Ok(Some(id)) => {
+                        out["exportRequested"] = json!(true);
+                        out["requestId"] = json!(id);
+                    }
+                    Ok(None) => {}
+                    Err(err) => out["exportError"] = json!(err),
+                }
+                out
             }
             _ => json!({"success": false, "error": format!("未知下载操作：{op}")}),
         }
@@ -2141,6 +3528,10 @@ impl LiveRuntime {
                 }
                 let ffmpeg_path = ffmpeg_tool("ffmpeg");
                 let ffprobe_path = ffmpeg_tool("ffprobe");
+                let download_encoder = normalize_download_encoder(
+                    settings.get("download_encoder").and_then(Value::as_str),
+                )
+                .unwrap_or_else(|_| "auto".into());
                 let runner = StdProcessRunner;
                 if require_1080 {
                     let mut below = Vec::new();
@@ -2274,12 +3665,18 @@ impl LiveRuntime {
                             )
                         };
                         let mut pick = |ffmpeg: &str| {
-                            merge_runner::pick_merge_encoder(
+                            merge_runner::pick_merge_h264_encoder(
                                 &runner,
                                 ffmpeg,
                                 platform(),
+                                Some(download_encoder.as_str()),
                                 Some(cancel_threshold.clone()),
                             )
+                            .unwrap_or_else(|_| "libx264".into())
+                        };
+                        let fallback_ffmpeg = ffmpeg_path.clone();
+                        let mut on_encoder_fallback = |failed: &str| {
+                            merge_runner::invalidate_merge_encoder_cache(&fallback_ffmpeg, failed);
                         };
                         let result = merge_runner::run_merge(
                             &mut task,
@@ -2295,6 +3692,7 @@ impl LiveRuntime {
                             cancel.clone(),
                             &mut update,
                             None,
+                            Some(&mut on_encoder_fallback),
                         );
                         match result {
                             Ok(()) => {
@@ -2728,6 +4126,13 @@ impl LiveRuntime {
             }
         }
         Ok(())
+    }
+}
+
+impl Drop for LiveRuntime {
+    fn drop(&mut self) {
+        self.cancel_active_text_exports();
+        let _ = self.clear_group_movies();
     }
 }
 
